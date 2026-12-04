@@ -214,7 +214,7 @@ impl PhosphorApp {
         self.watch_screens(wall);
         self.remember_output_screens();
         self.outputs_over_controls(&ctx);
-        crate::panels::follow_selection_comp(&mut self.state.comp, self.state.selected);
+        crate::panels::follow_selection_comp(&mut self.state.comp, self.state.selected, &mut self.state.comp_followed);
         self.state.control.selected_layer = self.state.selected;
         {
             #[cfg(not(target_arch = "wasm32"))]
