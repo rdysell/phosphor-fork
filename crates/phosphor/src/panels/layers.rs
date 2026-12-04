@@ -36,6 +36,22 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
         if crate::ui::command(ui, label(icon::PLUS, "Add Layer")).clicked() {
             st.add_layer();
         }
+        if crate::ui::command(ui, label(icon::TEXT_T, "Add Text"))
+            .on_hover_text("Add a text layer and edit it in the Inspector")
+            .clicked()
+        {
+            let layer = st.comp.add_layer();
+            let style = phosphor_engine::TextStyle {
+                text: "Text".into(),
+                box_width: Some(crate::text::DEFAULT_BOX_WIDTH),
+                ..crate::text::default_style()
+            };
+            layer.name = "Text".into();
+            layer.source = SourceSpec::Text(style);
+            layer.blend = phosphor_engine::BlendMode::Normal;
+            st.selected = Some(layer.id);
+            st.also_selected.clear();
+        }
         if crate::ui::command(ui, label(icon::FRAME_CORNERS, "Comp")).on_hover_text("A group of layers with a canvas of its own: its own size, mixed into the master or sent to outputs of its own").clicked() {
             let n = st.comp.comps.len().max(1) + 1;
             add_comp_selected(&mut st.comp, &mut st.selected, &format!("Comp {n}"));

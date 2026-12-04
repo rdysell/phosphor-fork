@@ -253,7 +253,9 @@ pub(crate) fn clips(ui: &mut egui::Ui, st: &mut State) {
     match comp_act {
         // Selected, as on its band in Layers / Stack: the open comp follows the selection.
         Some((id, CompRowAct::Select)) => st.selected = Some(id),
-        Some((id, CompRowAct::AddLayer)) => add_layer_in(st, id),
+        Some((id, CompRowAct::AddLayer)) => {
+            add_layer_in(st, id);
+        }
         Some((id, CompRowAct::Only)) => {
             st.selected = Some(id);
             super::stack::apply_comp_band_act(st, id, super::stack::CompBandAct::Only);

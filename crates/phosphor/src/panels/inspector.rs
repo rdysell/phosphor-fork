@@ -884,17 +884,18 @@ pub(crate) fn zone_requests(ctx: &egui::Context, st: &mut State) {
 }
 
 /// Edits a text layer: the words, font (searchable list of built-in and installed fonts), size, color,
-/// alignment, outline and line spacing. Changes redraw the layer in the background.
+/// alignment, outline, line spacing and wrapping. Changes redraw the layer in the background.
 /// Returns true when "From a file…" was pressed (the caller opens the file dialog).
 pub(crate) fn text_editor(ui: &mut egui::Ui, style: &mut phosphor_engine::TextStyle, id: u64, numbers: &[(u64, String)]) -> bool {
     let mut from_file = false;
     use phosphor_engine::TextAlign;
     ui.add(egui::TextEdit::multiline(&mut style.text).desired_rows(3).desired_width(f32::INFINITY).hint_text("Type your text (Enter for a new line)"));
+    let fonts = crate::text::fonts();
     // (Font, color and alignment wrap in a narrow Inspector.)
     crate::ui::toolbar(ui, |ui| {
         crate::ui::dropdown(ui, ("font", id), 170.0).selected_text(crate::text::font_name(&style.font)).height(320.0).show_ui(ui, |ui| {
             let (q, _) = crate::ui::search_field(ui, ("font", id), "Search fonts", 180.0);
-            for f in crate::text::fonts().iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).take(400) {
+            for f in fonts.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).take(400) {
                 crate::ui::pick_value(ui, &mut style.font, f.id.clone(), &f.name);
             }
         });
@@ -914,13 +915,45 @@ pub(crate) fn text_editor(ui: &mut egui::Ui, style: &mut phosphor_engine::TextSt
         });
         help(ui, "Move, scale or animate it with effects (Zoom/Rotate, Tile, Wave…) and the layer's blend mode.");
     });
+    if let Some(face) = fonts.iter().find(|f| f.id == style.font) {
+        let mut styles: Vec<_> = fonts.iter().filter(|f| f.family == face.family).collect();
+        if styles.len() > 1 {
+            styles.sort_by_key(|f| f.weight);
+            crate::ui::field(ui, "Font style", |ui| {
+                crate::ui::dropdown(ui, ("font_style", id), 150.0).selected_text(&face.style).show_ui(ui, |ui| {
+                    for f in styles {
+                        crate::ui::pick_value(ui, &mut style.font, f.id.clone(), &f.style).on_hover_text(&f.name);
+                    }
+                });
+            });
+        }
+    }
     // Size, outline, line spacing: controls of their own (mappable, keyable on the timeline, OSC).
     for (i, part) in phosphor_engine::TextStyle::PARTS.iter().enumerate() {
         ui.horizontal(|ui| {
             let level = Level::range(style.part_mut(i), part.min, part.max, part.name).default(part.default).target(ControlTarget::TextPart { layer: id, part: i as u8 });
-            if i == 0 { level.tip("Text height, as a share of the picture's height") } else { level }.show(ui);
+            match i {
+                0 => level.tip("Text height, as a share of the picture's height"),
+                2 => level.tip("Line height relative to the font's default"),
+                _ => level,
+            }.show(ui);
         });
     }
+    crate::ui::field(ui, "Box width", |ui| {
+        let mut wrap = style.box_width.is_some();
+        if toggle(ui, &mut wrap, "Wrap text").changed() {
+            style.box_width = wrap.then_some(crate::text::DEFAULT_BOX_WIDTH);
+        }
+        if let Some(width) = &mut style.box_width {
+            let mut percent = *width * 100.0;
+            if guarded!(ui, percent, egui::DragValue::new(&mut percent).range(1.0..=100.0).max_decimals(0).suffix("%"))
+                .on_hover_text("Width of the centered text box, as a percentage of the picture width")
+                .changed()
+            {
+                *width = percent / 100.0;
+            }
+        }
+    });
     // Live words and parts: folded away until they're in use (most text layers are just words).
     let live = !matches!(style.live, phosphor_engine::LiveText::Off) || !style.parts.is_empty();
     crate::ui::subsection(ui, ("text_live_parts", id), "Live text and parts", live, |ui| {

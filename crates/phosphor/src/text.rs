@@ -1,17 +1,27 @@
 //! Text layers: draws a `TextStyle` into an RGBA picture on the CPU (ab_glyph). Runs off the UI thread
 //! (see `MediaManager::sync`) and only when the text or its style changes; the result goes up like an image.
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 use phosphor_engine::{TextAlign, TextStyle};
+use unicode_segmentation::UnicodeSegmentation;
+
+pub const DEFAULT_BOX_WIDTH: f32 = 0.8;
 
 /// A font you can pick: shown name, and the `TextStyle::font` value that selects it.
 #[derive(Clone, Debug)]
 pub struct FontChoice {
     pub name: String,
     pub id: String,
+    pub family: String,
+    pub style: String,
+    pub weight: u16,
 }
 
-pub const BUILTIN: [(&str, &str); 3] = [("Phosphor Sans (light)", "builtin:sans"), ("Phosphor Mono", "builtin:mono"), ("Phosphor Logo", "builtin:logo")];
+const BUILTIN: [(&str, &str, &str, &str, u16); 3] = [
+    ("Phosphor Sans (light)", "builtin:sans", "Phosphor Sans", "Light", 300),
+    ("Phosphor Mono", "builtin:mono", "Phosphor Mono", "Regular", 400),
+    ("Phosphor Logo", "builtin:logo", "Phosphor Logo", "Regular", 400),
+];
 
 /// The logo font (the opening screen's PHOSPHOR), shipped inside the app so it looks the same everywhere (SIL Open
 /// Font License: assets/fonts/OFL.txt).
@@ -30,7 +40,13 @@ pub fn fonts() -> FontList {
     if let Some(list) = font_list().read().ok().and_then(|l| l.clone()) {
         return list;
     }
-    let mut out: Vec<FontChoice> = BUILTIN.iter().map(|(n, id)| FontChoice { name: n.to_string(), id: id.to_string() }).collect();
+    let mut out: Vec<FontChoice> = BUILTIN.iter().map(|&(name, id, family, style, weight)| FontChoice {
+        name: name.into(),
+        id: id.into(),
+        family: family.into(),
+        style: style.into(),
+        weight,
+    }).collect();
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut found = system_fonts();
@@ -111,6 +127,8 @@ fn system_fonts() -> Vec<FontChoice> {
 /// The faces in one font file (a collection holds several).
 #[cfg(not(target_arch = "wasm32"))]
 fn faces_in(path: &std::path::Path) -> Vec<FontChoice> {
+    use ttf_parser::name_id as names;
+
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
     if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
         return Vec::new();
@@ -120,26 +138,27 @@ fn faces_in(path: &std::path::Path) -> Vec<FontChoice> {
     let mut out = Vec::new();
     for index in 0..count.min(24) {
         let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
-        let Some(name) = face_name(&face) else { continue };
+        let family = face_name(&face, names::TYPOGRAPHIC_FAMILY).or_else(|| face_name(&face, names::FAMILY));
+        let style = face_name(&face, names::TYPOGRAPHIC_SUBFAMILY)
+            .or_else(|| face_name(&face, names::SUBFAMILY))
+            .unwrap_or_else(|| "Regular".into());
+        let name = face_name(&face, names::FULL_NAME).or_else(|| family.as_ref().map(|f| {
+            if style == "Regular" { f.clone() } else { format!("{f} {style}") }
+        }));
+        let Some(name) = name else { continue };
         let id = if count > 1 { format!("{}#{index}", path.display()) } else { path.display().to_string() };
-        out.push(FontChoice { name, id });
+        let family = family.unwrap_or_else(|| name.clone());
+        out.push(FontChoice { name, id, family, style, weight: face.weight().to_number() });
     }
     out
 }
 
-/// "Avenir Next Bold": the full name, or family + style.
 #[cfg(not(target_arch = "wasm32"))]
-fn face_name(face: &ttf_parser::Face) -> Option<String> {
-    let get = |id: u16| {
-        face.names().into_iter().filter(|n| n.name_id == id).find_map(|n| n.to_string()).filter(|s| !s.trim().is_empty() && !s.starts_with('.'))
-    };
-    get(ttf_parser::name_id::FULL_NAME).or_else(|| {
-        let family = get(ttf_parser::name_id::FAMILY)?;
-        Some(match get(ttf_parser::name_id::SUBFAMILY) {
-            Some(style) if style != "Regular" => format!("{family} {style}"),
-            _ => family,
-        })
-    })
+fn face_name(face: &ttf_parser::Face, id: u16) -> Option<String> {
+    face.names().into_iter()
+        .filter(|n| n.name_id == id)
+        .filter_map(|n| n.to_string())
+        .find(|s| !s.trim().is_empty() && !s.starts_with('.'))
 }
 
 /// Font file bytes and the face index for a `TextStyle::font` value.
@@ -164,6 +183,51 @@ fn font_data(id: &str) -> Result<(std::borrow::Cow<'static, [u8]>, u32), String>
     }
 }
 
+fn text_advance<F: Font>(text: &str, font: &impl ScaleFont<F>, prev: &mut Option<GlyphId>) -> f32 {
+    let mut x = 0.0;
+    for c in text.chars() {
+        let id = font.glyph_id(c);
+        if let Some(p) = *prev {
+            x += font.kern(p, id);
+        }
+        x += font.h_advance(id);
+        *prev = Some(id);
+    }
+    x
+}
+
+fn wrap_space(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\u{00a0}' | '\u{2007}' | '\u{202f}')
+}
+
+/// Prefer a break at whitespace. A word wider than the box can break between graphemes.
+fn wrap_line<'a, F: Font>(mut line: &'a str, limit: f32, font: &impl ScaleFont<F>, lines: &mut Vec<&'a str>) {
+    if line.is_empty() {
+        lines.push(line);
+    }
+    while !line.is_empty() {
+        let mut width = 0.0;
+        let mut prev = None;
+        let mut break_at = None;
+        let mut was_space = false;
+        let mut end = line.len();
+        for (i, grapheme) in line.grapheme_indices(true) {
+            let space = grapheme.chars().all(wrap_space);
+            if space && !was_space && i > 0 {
+                break_at = Some(i);
+            }
+            was_space = space;
+            width += text_advance(grapheme, font, &mut prev);
+            if width > limit && i > 0 {
+                end = break_at.unwrap_or(i);
+                break;
+            }
+        }
+        lines.push(&line[..end]);
+        line = line[end..].trim_start_matches(wrap_space);
+    }
+}
+
 /// Draws the text centered vertically in a `w`×`h` transparent picture (straight RGBA).
 pub fn render(style: &TextStyle, w: u32, h: u32) -> Result<image::RgbaImage, String> {
     let (bytes, index) = font_data(&style.font)?;
@@ -172,26 +236,22 @@ pub fn render(style: &TextStyle, w: u32, h: u32) -> Result<image::RgbaImage, Str
     let px = (style.size.clamp(0.01, 2.0) * h as f32).max(4.0);
     let font = font.as_scaled(PxScale::from(px));
     let line_h = (font.ascent() - font.descent() + font.line_gap()) * style.line_spacing.clamp(0.5, 3.0);
-    let lines: Vec<&str> = style.text.split('\n').collect();
-    let width_of = |line: &str| {
-        let mut x = 0.0;
-        let mut prev = None;
-        for c in line.chars() {
-            let g = font.glyph_id(c);
-            if let Some(p) = prev {
-                x += font.kern(p, g);
-            }
-            x += font.h_advance(g);
-            prev = Some(g);
+    let box_width = style.box_width.map(|fraction| (fraction.clamp(0.01, 1.0) * w as f32).max(1.0));
+    let mut lines = Vec::new();
+    for line in style.text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(width) = box_width {
+            wrap_line(line, width, &font, &mut lines);
+        } else {
+            lines.push(line);
         }
-        x
-    };
+    }
     let mut cover = vec![0f32; (w * h) as usize];
     let block = line_h * lines.len() as f32 - (line_h - (font.ascent() - font.descent()));
     let mut baseline = (h as f32 - block) / 2.0 + font.ascent();
-    let margin = px * 0.25;
-    for line in &lines {
-        let lw = width_of(line);
+    let margin = box_width.map_or(px * 0.25, |width| (w as f32 - width) / 2.0);
+    for line in lines {
+        let lw = text_advance(line, &font, &mut None);
         let mut x = match style.align {
             TextAlign::Left => margin,
             TextAlign::Center => (w as f32 - lw) / 2.0,
@@ -273,6 +333,47 @@ mod tests {
         assert!((cx - 320.0).abs() < 40.0 && (cy - 180.0).abs() < 40.0, "centered: {cx},{cy}");
         let dark = img.pixels().filter(|p| p[3] > 200 && p[0] < 40).count();
         assert!(dark > 200, "outline pixels: {dark}");
+    }
+
+    #[test]
+    fn box_width_wraps_words_and_keeps_manual_breaks() {
+        let style = TextStyle { text: "Hello world\r\n\r\nAgain".into(), box_width: Some(0.28), ..Default::default() };
+        let manual = TextStyle { text: "Hello\nworld\n\nAgain".into(), box_width: None, ..style.clone() };
+        assert_eq!(render(&style, 320, 180).unwrap(), render(&manual, 320, 180).unwrap());
+        let unwrapped = TextStyle { box_width: None, ..style.clone() };
+        assert_ne!(render(&style, 320, 180).unwrap(), render(&unwrapped, 320, 180).unwrap());
+    }
+
+    #[test]
+    fn narrow_boxes_keep_combining_marks_with_their_letter() {
+        let (bytes, index) = font_data("builtin:sans").unwrap();
+        let font = FontRef::try_from_slice_and_index(&bytes, index).unwrap();
+        let font = font.as_scaled(32.0);
+        let mut lines = Vec::new();
+        wrap_line("e\u{301}A", 1.0, &font, &mut lines);
+        assert_eq!(lines, ["e\u{301}", "A"]);
+    }
+
+    #[test]
+    fn text_box_survives_layer_duplication_and_project_reload() {
+        use phosphor_engine::{Composition, SourceSpec};
+
+        let mut comp = Composition::default();
+        let layer = comp.add_layer();
+        let original = TextStyle { box_width: Some(0.65), ..Default::default() };
+        layer.source = SourceSpec::Text(original.clone());
+        let original_id = layer.id;
+        let template = layer.clone();
+        let mut duplicate = comp.adopt_layer(template);
+        assert_eq!(duplicate.source, SourceSpec::Text(original.clone()));
+        let edited = TextStyle { text: "Next title".into(), box_width: Some(0.4), ..original.clone() };
+        duplicate.source = SourceSpec::Text(edited.clone());
+        let duplicate_id = duplicate.id;
+        comp.layers.push(duplicate);
+
+        let loaded = Composition::from_json(&comp.to_json()).unwrap();
+        assert_eq!(loaded.layer(original_id).unwrap().source, SourceSpec::Text(original));
+        assert_eq!(loaded.layer(duplicate_id).unwrap().source, SourceSpec::Text(edited));
     }
 
     #[test]

@@ -25,6 +25,7 @@ roxmltree = "0.20"
 egui-phosphor = { version = "0.14", features = ["regular", "fill"] }
 ab_glyph = "0.2"
 ttf-parser = "0.25"
+unicode-segmentation = "1"
 epaint_default_fonts = "0.36"
 rustc-demangle = "0.1"
 

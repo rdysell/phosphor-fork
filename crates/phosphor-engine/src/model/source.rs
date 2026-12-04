@@ -52,6 +52,9 @@ pub struct TextStyle {
     /// Dark outline width as a fraction of the letter height (0 = none).
     pub outline: f32,
     pub line_spacing: f32,
+    /// Width of the centered wrapping box as a fraction of the picture width. None uses manual line breaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_width: Option<f32>,
     /// Text in parts (a file's lines, sentences or words), shown one at a time: `text` is the part showing.
     pub parts: Vec<String>,
     pub part: usize,
@@ -152,7 +155,7 @@ impl LiveText {
 
 impl Default for TextStyle {
     fn default() -> Self {
-        Self { text: "PHOSPHOR".into(), font: "builtin:sans".into(), size: 0.18, color: [255, 255, 255, 255], align: TextAlign::Center, outline: 0.0, line_spacing: 1.0, parts: Vec::new(), part: 0, chunk_by: ChunkBy::Line, live: LiveText::Off, live_start: 0.0, live_source: String::new() }
+        Self { text: "PHOSPHOR".into(), font: "builtin:sans".into(), size: 0.18, color: [255, 255, 255, 255], align: TextAlign::Center, outline: 0.0, line_spacing: 1.0, box_width: None, parts: Vec::new(), part: 0, chunk_by: ChunkBy::Line, live: LiveText::Off, live_start: 0.0, live_source: String::new() }
     }
 }
 
