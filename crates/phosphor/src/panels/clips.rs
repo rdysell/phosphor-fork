@@ -206,12 +206,16 @@ pub(crate) fn clips(ui: &mut egui::Ui, st: &mut State) {
                     comp_act = Some((c.id, a));
                 }
             }
+            let off = comp_is_off(comp, cid);
             for idx in (0..n).rev() {
                 if comp.comp_of(&comp.layers[idx]) != cid {
                     continue;
                 }
                 let layer = &mut comp.layers[idx];
                 ui.horizontal(|ui| {
+                    if off {
+                        ui.multiply_opacity(OFF_COMP_ROWS);
+                    }
                     let thumb = layer_textures.get(&layer.id).map(|(t, _)| *t);
                     let (fill, beat_all, midi, stop) = row_header(ui, layer, thumb, selected, egui::vec2(ROW_HEADER_W, grid.cell.y));
                     if stop {
