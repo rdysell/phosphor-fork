@@ -171,6 +171,7 @@ impl LayerState {
                     muted: false,
                     // (A flashing clip that sets the opacity gives the old one back when it's let go.)
                     opacity: clip.opacity.map(|_| self.opacity),
+                    blend: clip.blend.map(|_| self.blend),
                     thumb: String::new(),
                     effects: Vec::new(),
                     dials: Vec::new(),
@@ -197,13 +198,26 @@ impl LayerState {
                     if let Some(o) = back.opacity {
                         self.opacity = o;
                     }
-                    self.source = back.source;
+                    if let Some(b) = back.blend {
+                        self.blend = b;
+                    }
+                    self.replace_source(back.source);
                     self.generator_values = back.generator_values;
                     self.generator_mods = back.mods;
                     self.active_clip = (back.id != 0).then_some(back.id);
                     self.playing = true;
                 }
-                _ => self.stop(now, secs),
+                // (Nothing was playing before the flash: the layer empties, with its own opacity and blend back.)
+                Some(back) => {
+                    if let Some(o) = back.opacity {
+                        self.opacity = o;
+                    }
+                    if let Some(b) = back.blend {
+                        self.blend = b;
+                    }
+                    self.stop(now, secs);
+                }
+                None => self.stop(now, secs),
             },
             TriggerMode::Piano => self.stop(now, secs),
             _ => {}
@@ -217,6 +231,14 @@ impl LayerState {
         self.generator_values.clear();
         self.generator_mods.clear();
         self.active_clip = None;
+    }
+
+    /// Stop the source and any playback that could start it again.
+    pub fn stop_playback(&mut self, now: f32, secs: f32) {
+        self.stop(now, secs);
+        self.flash_return = None;
+        self.collection = None;
+        self.autopilot = Autopilot::Off;
     }
 
     /// The slot autopilot plays after the current one (`pick` in 0..1 chooses the random one), or None.
@@ -323,6 +345,27 @@ mod tests {
         assert_eq!(l.opacity, 0.25);
         l.release_clip(2, 5.0, 0.0);
         assert_eq!(l.opacity, 0.6);
+    }
+
+    #[test]
+    fn a_clip_with_its_own_blend_mode_sets_the_layers_and_a_flash_gives_it_back() {
+        let mut l = layer_with(3);
+        l.blend = crate::BlendMode::Normal;
+        // (Clips in slots 0, 2 and 4.)
+        l.clips[2].blend = Some(crate::BlendMode::Screen);
+        l.clips[4].blend = Some(crate::BlendMode::Multiply);
+        l.clips[4].trigger = TriggerMode::Flash;
+        l.press_clip(0, 1.0, 0.0);
+        assert_eq!(l.blend, crate::BlendMode::Normal, "a clip without one leaves it");
+        l.press_clip(2, 2.0, 0.0);
+        assert_eq!(l.blend, crate::BlendMode::Screen);
+        l.press_clip(4, 3.0, 0.0);
+        assert_eq!(l.blend, crate::BlendMode::Multiply);
+        l.release_clip(4, 4.0, 0.0);
+        assert_eq!(l.blend, crate::BlendMode::Screen, "let go: the one before comes back");
+        let old: Clip = serde_json::from_str(r#"{"id":5,"source":{"Generator":"plasma"}}"#).unwrap();
+        assert_eq!(old.blend, None, "older saves have none");
+        assert!(!serde_json::to_string(&old).unwrap().contains("blend"), "none = not written");
     }
 
     #[test]

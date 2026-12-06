@@ -245,9 +245,10 @@ fn frame(job: &FrameJob, now: f64, core: &Core, presenter: &mut blit::Presenter)
         let mut held = core.lock();
         let RenderCore { engine, media, mod_phases, .. } = &mut *held;
         let Some(engine) = engine.as_mut() else { return };
-        let comp = &*job.comp;
+        let playback = job.comp.with_column_voices();
+        let comp = playback.as_ref();
         media.sync(comp, engine);
-        media.preload_clips(comp, job.clip_page, crate::panels::CLIP_PAGE_SIZE);
+        media.preload_clips(&job.comp, job.clip_page, crate::panels::CLIP_PAGE_SIZE);
         media.update_video(comp, engine, now);
         let mut mods = job.inputs_at(now);
         mods.shared = phosphor_engine::evaluate(&comp.modulators, &mods, mod_phases);

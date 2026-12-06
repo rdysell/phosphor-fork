@@ -7,7 +7,7 @@ use super::clip_grid::*;
 pub const CLIP_PAGE_SIZE: usize = 9;
 
 /// Cut / Fade and Now / Beat / Bar: how clips and media land on layers.
-pub fn launch_controls(ui: &mut egui::Ui, comp: &mut phosphor_engine::Composition) {
+pub fn launch_controls(ui: &mut egui::Ui, comp: &mut phosphor_engine::Composition, categories: &crate::explorer::shader_categories::ShaderCategories) {
     ui.label(RichText::new("Launch").small().color(crate::theme::weak()));
     let fade_target = ControlTarget::App(phosphor_engine::AppControl::LaunchFade);
     let was = comp.launch.fade;
@@ -28,7 +28,7 @@ pub fn launch_controls(ui: &mut egui::Ui, comp: &mut phosphor_engine::Compositio
             comp.set_launch_style(style);
         }
         let mut effect = comp.launch.transition_effect.clone();
-        if super::inspector::transition_effect_combo(ui, "launch_fx", comp.launch.style, &mut effect) {
+        if super::inspector::transition_effect_combo(ui, "launch_fx", comp.launch.style, &mut effect, categories) {
             comp.set_transition_effect(&effect);
         }
         if comp.layers.iter().any(|l| l.transition_kind != comp.launch.style) {
@@ -56,7 +56,6 @@ pub fn launch_controls(ui: &mut egui::Ui, comp: &mut phosphor_engine::Compositio
 /// What `clip_editor` asks for (the rest it changes on the clip directly).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ClipAct {
-    Trigger,
     MatchBeat,
     StoreCurrent,
     /// The layer's picture now becomes the clip's picture in the grid.
@@ -66,16 +65,58 @@ pub(crate) enum ClipAct {
     Favorite,
 }
 
-/// One clip's settings: name, trigger (and its MIDI / key mapping), how a press plays it, sound, its own settings,
+/// One clip's settings: name, mapped trigger, sound, its own settings,
 /// and store / clear. The clip cell's right-click menu and the Inspector both show this.
+/// The clip's own opacity and blend mode on its lane: the layer takes them whenever this clip plays (from its cell
+/// or with its column), so clips on one lane can mix in differently. Until one is changed the layer's own show and
+/// the clip leaves them as they are; changing either sets both; "Use the layer's" goes back. While the clip is the one playing, a change shows
+/// at once.
+pub(crate) fn clip_look(ui: &mut egui::Ui, layer: &mut LayerState, c: usize) {
+    let (lid, layer_opacity, layer_blend) = (layer.id, layer.opacity, layer.blend);
+    let playing = layer.active_slot() == Some(c);
+    let Some(k) = layer.clips.get_mut(c).filter(|k| !k.is_empty()) else { return };
+    let mut opacity = k.opacity.unwrap_or(layer_opacity);
+    let mut set_opacity = None;
+    if Level::percent(&mut opacity, "Opacity").default(1.0).tip("This clip's opacity: the layer fades to it whenever this clip plays").show(ui).changed() {
+        set_opacity = Some(opacity.clamp(0.0, 1.0));
+    }
+    let shown = k.blend.unwrap_or(layer_blend);
+    let mut blend = shown;
+    crate::ui::field(ui, "Blend mode", |ui| {
+        choice_combo(ui, ("clip_blend", lid, c), &mut blend, 150.0, false)
+            .on_hover_text("How this clip mixes onto the layers below when it plays (Add, Multiply, Screen, Overlay…)");
+    });
+    // (A pick from the list doesn't mark the combo itself changed: compare.)
+    let set_blend = (blend != shown).then_some(blend);
+    // Either one set gives the clip its whole look: both as shown, so a clip can keep Normal under a layer that an
+    // Add clip left on Add.
+    if set_opacity.is_some() || set_blend.is_some() {
+        k.opacity = Some(set_opacity.unwrap_or(opacity));
+        k.blend = Some(set_blend.unwrap_or(blend));
+    }
+    if k.opacity.is_some() || k.blend.is_some() {
+        if crate::ui::command(ui, "Use the layer's").on_hover_text("This clip leaves the layer's opacity and blend mode as they are again").clicked() {
+            (k.opacity, k.blend) = (None, None);
+        }
+    } else {
+        hint(ui, "The layer's own until you change them");
+    }
+    if playing {
+        if let Some(o) = set_opacity {
+            layer.opacity = o;
+        }
+        if let Some(b) = set_blend {
+            layer.blend = b;
+        }
+    }
+}
+
 pub(crate) fn clip_editor(ui: &mut egui::Ui, layer: &mut LayerState, c: usize, filled: bool, is_movie: bool) -> Option<ClipAct> {
     let mut act = None;
     if filled {
         crate::ui::text_field(ui, &mut layer.clip_slot_mut(c).name, "clip name", None);
+        clip_look(ui, layer, c);
         ui.horizontal_wrapped(|ui| {
-            if crate::ui::command(ui, label(icon::PLAY, "Trigger")).clicked() {
-                act = Some(ClipAct::Trigger);
-            }
             let target = ControlTarget::TriggerClip { layer: layer.id, slot: c };
             ui.menu_button(label(icon::PLUG, "Map…"), |ui| learn_items(ui, &target)).response.on_hover_text("Trigger it from a MIDI pad, a key or OSC");
             if is_movie
@@ -93,23 +134,15 @@ pub(crate) fn clip_editor(ui: &mut egui::Ui, layer: &mut LayerState, c: usize, f
             }
         });
         let current = layer.clip_settings();
-        let (lid, layer_opacity) = (layer.id, layer.opacity);
+        let lid = layer.id;
         let k = layer.clip_slot_mut(c);
-        crate::ui::field(ui, "When pressed", |ui| {
+        crate::ui::field(ui, "Mapped trigger", |ui| {
             choice_combo(ui, ("clip_trigger", lid, c), &mut k.trigger, 150.0, false);
         });
         if is_movie {
             crate::ui::toggle(ui, &mut k.muted, "Mute sound").on_hover_text("This clip plays without sound, wherever it's triggered");
         }
         super::clip_keep::keep_with_clip(ui, &mut k.own, current, &k.name);
-        // The layer's opacity when this clip plays (off: the clip leaves it alone; on starts at the layer's now).
-        let mut sets = k.opacity.is_some();
-        if crate::ui::toggle(ui, &mut sets, "Sets the layer's opacity").on_hover_text("When this clip plays, the layer's opacity jumps to this level (off: the clip leaves the opacity as it is)").changed() {
-            k.opacity = sets.then_some(layer_opacity);
-        }
-        if let Some(o) = k.opacity.as_mut() {
-            Level::percent(o, "Opacity").default(1.0).show(ui);
-        }
         // Projects from before clips had their own effects: such a clip swaps the layer's whole chain.
         if let Some(o) = k.own.as_mut().filter(|o| o.with_effects) {
             let mut with = true;
@@ -135,31 +168,24 @@ pub(crate) fn clip_editor(ui: &mut egui::Ui, layer: &mut LayerState, c: usize, f
 }
 
 /// Carries out a `clip_editor` request for clip `c` of layer `layer` (grid menu and Inspector alike).
-pub(crate) fn apply_clip_act(st: &mut State, layer: u64, c: usize, act: ClipAct, now: f64) {
+pub(crate) fn apply_clip_act(st: &mut State, layer: u64, c: usize, act: ClipAct) {
     match act {
-        ClipAct::Trigger => st.trigger(Trigger::Clip { layer, slot: c }, now),
         ClipAct::MatchBeat => {
             #[cfg(not(target_arch = "wasm32"))]
             st.match_beat(crate::media::rhythm::MatchTarget::Clip(layer, c));
         }
-        // The layer's source, values and modulation as this clip (and it's the playing one now).
+        // Store the layer's source and settings without putting this slot on air.
         ClipAct::StoreCurrent => {
-            let Some(l) = st.comp.layer_mut(layer) else { return };
-            let (src, vals, mods, name, id) = (l.source.clone(), l.generator_values.clone(), l.generator_mods.clone(), l.name.clone(), l.id);
-            if src != SourceSpec::None {
-                let effects = l.clip_effects.clone();
-                let slot = l.clip_slot_mut(c);
-                slot.source = src;
-                slot.generator_values = vals;
-                slot.mods = mods;
-                slot.name = name;
-                slot.id = id * 1000 + c as u64 + 1;
-                // The effects playing with it now become the clip's.
-                slot.effects = effects;
-                let id = slot.id;
-                l.active_clip = Some(id);
-                l.clip_effects_from = phosphor_engine::EffectsOwner::Clip(id);
-            }
+            let Some(l) = st.comp.layer(layer).filter(|l| l.source != SourceSpec::None) else { return };
+            let (source, values, mods, name, effects) = (l.source.clone(), l.generator_values.clone(), l.generator_mods.clone(), l.name.clone(), l.clip_effects.clone());
+            let id = l.clips.get(c).map(|slot| slot.id).filter(|&id| id != 0).unwrap_or_else(|| st.comp.new_id());
+            let slot = st.comp.layer_mut(layer).unwrap().clip_slot_mut(c);
+            slot.id = id;
+            slot.source = source;
+            slot.generator_values = values;
+            slot.mods = mods;
+            slot.name = name;
+            slot.effects = effects;
         }
         ClipAct::Thumbnail => st.clip_thumb_request = Some((layer, c)),
         ClipAct::Favorite => {
@@ -184,14 +210,17 @@ pub(crate) fn clips(ui: &mut egui::Ui, st: &mut State) {
     let now = ui.ctx().input(|i| i.time);
     transport_bar(ui, st);
     ui.add_space(4.0);
-    let (grid, mut out) = Grid::new(ui, st);
+    let grid = Grid::new(ui, st);
+    let mut out = RowOut::default();
     let mut add_layer = false;
+    let mut layer_drop = None;
+    let grid_area;
     let mut comp_act: Option<(u64, CompRowAct)> = None;
     {
-        let State { comp, thumbs, clip_cells, preview_wants, preview_keys, preview_textures, layer_textures, selected, also_clips, controls_locked, .. } = st;
+        let State { comp, thumbs, clip_cells, preview_wants, preview_keys, preview_textures, layer_textures, selected, selected_clip, also_clips, controls_locked, .. } = st;
         let ctx = ui.ctx().clone();
         let mut cx = CellCtx { thumbs, clip_cells, preview_wants, preview_keys, preview_textures, also_clips, ctx };
-        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+        let scroll = egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             column_headers(ui, &grid, ROW_HEADER_W, &mut out);
             let n = comp.layers.len();
             // Every comp's rows, under its name (as in Layers), the later comp first. Always open here: a fold made in
@@ -217,7 +246,11 @@ pub(crate) fn clips(ui: &mut egui::Ui, st: &mut State) {
                         ui.multiply_opacity(OFF_COMP_ROWS);
                     }
                     let thumb = layer_textures.get(&layer.id).map(|(t, _)| *t);
-                    let (fill, beat_all, midi, stop) = row_header(ui, layer, thumb, selected, egui::vec2(ROW_HEADER_W, grid.cell.y));
+                    let (fill, beat_all, midi, stop, dropped) = row_header(ui, layer, thumb, selected, selected_clip, egui::vec2(ROW_HEADER_W, grid.cell.y));
+                    if selected_clip.is_none() {
+                        cx.also_clips.clear();
+                    }
+                    if let Some(from) = dropped { layer_drop = Some((from, layer.id)); }
                     if stop {
                         out.stop = Some(layer.id);
                     }
@@ -246,7 +279,12 @@ pub(crate) fn clips(ui: &mut egui::Ui, st: &mut State) {
             super::clip_lasers::laser_rows(ui, &grid, comp, ROW_HEADER_W);
             crate::ui::carry_scroll(ui);
         });
+        grid_area = scroll.inner_rect;
     }
+    if !st.controls_locked {
+        if let Some((from, onto)) = layer_drop { st.comp.drop_layer(from, onto); }
+    }
+    grid_keys(ui, st, grid_area);
     if add_layer {
         st.add_layer();
     }
@@ -370,13 +408,8 @@ pub(crate) fn row_menu(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerStat
         });
         let pick = crate::ui::command(ui, label(icon::SLIDERS_HORIZONTAL, "Pick a clip by value…")).on_hover_text("One knob or fader picks among this row's clips (map it: right-click › Listen)");
         map_menu(ui, &pick, ControlTarget::LayerClipPick(layer.id));
-        let random = crate::ui::command(ui, label(icon::DICE_FIVE, "Random clip"))
-            .on_hover_text("Play another of this row's clips, at random · right-click: map it to a pad, a key or OSC · on a timer: Autopilot › Random, below");
-        map_menu(ui, &random, ControlTarget::LayerRandomClip(layer.id));
-        if random.clicked() {
-            *row_midi = Some(RowAct::Random);
-            ui.close();
-        }
+        ui.menu_button(label(icon::DICE_FIVE, "Map random clip…"), |ui| learn_items(ui, &ControlTarget::LayerRandomClip(layer.id)))
+            .response.on_hover_text("Map a button or pad to pick a random clip in this row");
         ui.separator();
         crate::ui::heading_help(ui, format!("{} Plays on", icon::STACK), "Share this row's clips over the layers beside it (same group): each clip on the next layer, or on one with nothing playing.");
         choice_buttons(ui, &mut layer.voices, |_, _| {});
@@ -402,12 +435,13 @@ pub(crate) fn row_menu(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerStat
         }
 }
 
-fn row_header(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerState, thumb: Option<egui::TextureId>, selected: &mut Option<u64>, size: egui::Vec2) -> (bool, bool, Option<RowAct>, bool) {
+fn row_header(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerState, thumb: Option<egui::TextureId>, selected: &mut Option<u64>, selected_clip: &mut Option<(u64, usize)>, size: egui::Vec2) -> (bool, bool, Option<RowAct>, bool, Option<u64>) {
     use phosphor_engine::Autopilot;
     let mut row_midi = None;
     let mut stop = false;
     let mut fill = false;
     let mut beat_all = false;
+    let mut dropped = None;
     let is_selected = *selected == Some(layer.id);
     ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_min_size(size);
@@ -416,7 +450,9 @@ fn row_header(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerState, thumb:
         let has_sound = matches!(layer.source, SourceSpec::Movie { .. });
         // A movie also gets its playhead (slim) and speed beside the volume.
         let pic_h = (size.y - if has_sound { 72.0 } else { 34.0 }).clamp(30.0, 60.0);
-        let (pic, r) = ui.allocate_exact_size(egui::vec2(size.x - 6.0, pic_h), Sense::click());
+        let (pic, r) = ui.allocate_exact_size(egui::vec2(size.x - 6.0, pic_h), Sense::click_and_drag());
+        r.dnd_set_drag_payload(layer.id);
+        dropped = crate::ui::drop_payload::<u64>(&r).map(|p| *p).filter(|id| *id != layer.id);
         let p = ui.painter();
         p.rect_filled(pic, 4.0, Color32::BLACK);
         if let Some(t) = thumb.filter(|_| layer.enabled) {
@@ -435,8 +471,9 @@ fn row_header(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerState, thumb:
             badges.insert(0, (chip.clone(), words.as_str()));
         }
         let marks = super::layers::badge_chip(p, pic, &badges);
-        if r.on_hover_text(format!("Click to edit this layer (Inspector){marks}")).clicked() {
+        if r.on_hover_text(format!("Click to edit this layer (Inspector) · drag to reorder{marks}")).clicked() {
             *selected = Some(layer.id);
+            *selected_clip = None;
         }
         // Show/hide + opacity under the picture; mute + volume for layers with sound.
         ui.horizontal(|ui| {
@@ -459,12 +496,25 @@ fn row_header(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerState, thumb:
                 super::inspector::volume_bar(ui, layer, if layer.sync_beats <= 0.0 { half } else { size.x - 34.0 });
             });
         }
-        let name: String = layer.name.chars().take(20).collect();
-        ui.menu_button(RichText::new(name).color(ui.visuals().text_color()), |ui| {
-            row_menu(ui, layer, &mut fill, &mut beat_all, &mut row_midi);
-        })
-        .response
-        .on_hover_text("Click for autopilot and fill with variations");
+        let rename = ("clips_rename", layer.id);
+        ui.horizontal(|ui| {
+            let name = crate::ui::short_name(&layer.name, 20);
+            let response = crate::ui::command(ui, name).on_hover_text(format!("{} · Double-click to rename", layer.name));
+            if response.clicked() {
+                *selected = Some(layer.id);
+                *selected_clip = None;
+            }
+            if response.double_clicked() {
+                crate::ui::ask_rename(ui.ctx(), rename, &layer.name);
+            }
+            ui.menu_button(icon::DOTS_THREE, |ui| {
+                crate::ui::rename_item(ui, rename, &layer.name);
+                row_menu(ui, layer, &mut fill, &mut beat_all, &mut row_midi);
+            }).response.on_hover_text("Layer options");
+        });
+        if let Some(name) = crate::ui::renamed(ui.ctx(), rename) {
+            layer.rename(name);
+        }
         let when = if layer.autopilot_beats > 0.0 { format!("{:.0} beats", layer.autopilot_beats) } else { "at end".into() };
         if let Some(c) = layer.collection.clone() {
             // Playing a collection: say which, and a one-click stop right here.
@@ -480,7 +530,7 @@ fn row_header(ui: &mut egui::Ui, layer: &mut phosphor_engine::LayerState, thumb:
             ui.label(RichText::new(format!("{} {} · {when}", icon::AIRPLANE_TILT, layer.autopilot.name())).small().color(accent()));
         }
     });
-    (fill, beat_all, row_midi, stop)
+    (fill, beat_all, row_midi, stop, dropped)
 }
 
 /// The file a source plays: (name, path), for movies and pictures.

@@ -2,12 +2,31 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct LayerFit {
+    pub mode: FitMode,
+    pub zoom: f32,
+}
+
+impl From<FitMode> for LayerFit {
+    fn from(mode: FitMode) -> Self {
+        Self { mode, zoom: 0.0 }
+    }
+}
+
+impl LayerFit {
+    pub fn apply(self, u: &mut Uniforms, source: (u32, u32), canvas: (u32, u32)) {
+        u.uv_xform = fit_transform(source, canvas, self.mode);
+        u.p[15][0] = self.zoom;
+    }
+}
+
 /// Draws `frame` into `target` the way it would sit on the canvas (fit/fill/stretch).
-pub(super) fn push_fit_copy(target: wgpu::TextureView, frame: &Frame, canvas: (u32, u32), fit: FitMode, size: (u32, u32), passes: &mut Vec<Pass>) {
+pub(super) fn push_fit_copy(target: wgpu::TextureView, frame: &Frame, canvas: (u32, u32), fit: impl Into<LayerFit>, size: (u32, u32), passes: &mut Vec<Pass>) {
     let mut u = Uniforms::with_params(&[]);
     u.resolution = [size.0 as f32, size.1 as f32];
     u.opacity = 1.0;
-    u.uv_xform = fit_transform(frame.size(), canvas, fit);
+    fit.into().apply(&mut u, frame.size(), canvas);
     let (tex0, tex2, yuv) = frame.clone().bind();
     u.yuv = yuv;
     passes.push(Pass { entry: "fs_composite", target, tex0, tex1: None, tex2, uniforms: u, mesh: None, bufs: Vec::new() });

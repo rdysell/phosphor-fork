@@ -381,6 +381,8 @@ impl TransitionKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transition {
     pub from: SourceSpec,
+    /// Clip the outgoing source was playing, so it keeps its column's routing when stopped.
+    pub from_clip: Option<u64>,
     pub from_values: Vec<f32>,
     pub start: f32,
     pub duration: f32,

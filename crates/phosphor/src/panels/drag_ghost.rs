@@ -12,6 +12,10 @@ pub(crate) fn drag_ghost(ctx: &egui::Context, st: &State) {
         st.comp.media_bin.get(m.0).map(|m| label(icon::FILM_STRIP, &m.name))
     } else if let Some(s) = Dnd::payload::<SourceDrag>(ctx) {
         Some(label(icon::VIDEO_CAMERA, &s.name))
+    } else if let Some(d) = Dnd::payload::<super::clip_grid::ClipDrag>(ctx) {
+        let clip = st.comp.layer(d.layer).and_then(|l| l.clips.get(d.slot)).filter(|k| !k.is_empty());
+        let copy = ctx.input(|i| i.modifiers.alt);
+        clip.map(|k| label(if copy { icon::COPY } else { icon::FILM_STRIP }, &format!("{}{}", if k.name.is_empty() { k.source.label() } else { k.name.clone() }, if copy { " (copy)" } else { "" })))
     } else if let Some(l) = Dnd::payload::<crate::ui::LinkSource>(ctx) {
         Some(label(icon::LINK, &format!("Link {}: drop on a slider", l.name())))
     } else if let Some(id) = Dnd::payload::<u64>(ctx) {

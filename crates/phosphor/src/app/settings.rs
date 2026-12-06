@@ -87,10 +87,13 @@ impl PhosphorApp {
         if let Ok(json) = serde_json::to_string(&self.state.explorer.hidden) {
             storage.set_string(KEY_HIDDEN_FX, json);
         }
+        #[cfg(target_arch = "wasm32")]
+        storage.set_string(crate::explorer::shader_categories::STORAGE_KEY, self.state.explorer.shader_categories.to_json());
         #[cfg(not(target_arch = "wasm32"))]
         if let Ok(json) = serde_json::to_string(&self.state.folders.folders) {
             storage.set_string(KEY_WATCHED, json);
         }
+        storage.set_string(KEY_MEDIA_ARCHIVE, self.state.media_view.archive.clone().unwrap_or_default());
         storage.set_string(KEY_LIBRARY_DEFAULT, "1".into());
         if let Ok(json) = serde_json::to_string(&self.state.recent) {
             storage.set_string(KEY_RECENT_PROJECTS, json);

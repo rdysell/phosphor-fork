@@ -54,7 +54,7 @@ impl PhosphorApp {
         let snapshot = if bench.is_none() { crate::recovery::begin_session() } else { None };
         #[cfg(target_arch = "wasm32")]
         let snapshot: Option<()> = None;
-        let comp = match &bench {
+        let mut comp = match &bench {
             Some(cfg) => cfg.composition(),
             None => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -75,6 +75,11 @@ impl PhosphorApp {
                 recovered.or(show).or_else(|| stored(KEY_COMPOSITION).and_then(|json| Composition::from_json(&json).ok())).or_else(last).unwrap_or_else(Composition::opening)
             }
         };
+        for layer in &mut comp.layers {
+            if layer.name_follows_source.is_none() {
+                layer.refresh_source_name();
+            }
+        }
         let stream_settings = stored(KEY_STREAM).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let recorder_settings: Vec<crate::stream::StreamSettings> = stored(KEY_RECORDERS).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let mut detached: Vec<Tab> = stored(KEY_DETACHED).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -182,6 +187,7 @@ impl PhosphorApp {
                 comp,
                 core: super::render_core::Core::new(engine),
                 render_state,
+                column_preview: None,
                 texture: None,
                 texture_generation: 0,
                 layer_textures: HashMap::new(),
@@ -244,6 +250,7 @@ impl PhosphorApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 folders: crate::folders::FolderWatcher::new(stored(KEY_WATCHED).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()),
                 explorer: crate::explorer::ExplorerState {
+                    shader_categories: crate::explorer::shader_categories::ShaderCategories::load(stored(crate::explorer::shader_categories::STORAGE_KEY)),
                     favorites: stored(KEY_FAVORITES).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
                     hidden: stored(KEY_HIDDEN_FX).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
                     recent: stored(KEY_RECENT).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
@@ -304,8 +311,9 @@ impl PhosphorApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 isf: crate::isf_lib::IsfLibrary::scan(),
                 fx_clipboard: Vec::new(),
+                clip_clipboard: Vec::new(),
                 thumbs: Thumbs::new(),
-                media_view: Default::default(),
+                media_view: crate::panels::MediaView { archive: stored(KEY_MEDIA_ARCHIVE).filter(|s| !s.trim().is_empty()), ..Default::default() },
                 map_mode: false,
                 controls_locked: false,
                 fx_fades: Vec::new(),
@@ -463,6 +471,10 @@ impl PhosphorApp {
                 }
             }
             None => {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.bench.is_none() && crate::show::bundled().is_none() {
+            app.apply_next_audio_input();
         }
         app.install_native_menu();
         // A fresh install (nothing saved yet): say hello once.

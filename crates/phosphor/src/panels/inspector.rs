@@ -1,6 +1,7 @@
-//! Inspector for the selected layer.
+//! Inspector for a layer, clip, group or comp.
 
 use super::*;
+use crate::explorer::shader_categories::ShaderCategories;
 
 pub(crate) fn inspector(ui: &mut egui::Ui, st: &mut State) {
     // A slice or a Control Surface widget selected last: its settings here (the Studio's / the surface's editors).
@@ -25,9 +26,14 @@ pub(crate) fn inspector(ui: &mut egui::Ui, st: &mut State) {
         crate::ui::empty_note(ui, "Select a layer (or MASTER) to edit its source and effects.");
         return;
     };
+    if let Some((_, slot)) = st.selected_clip.filter(|(row, slot)| *row == sel && *slot < st.comp.clip_columns)
+        && st.comp.layer(sel).is_some()
+    {
+        clip_inspector(ui, st, sel, slot);
+        return;
+    }
     let clipboard_len = st.fx_clipboard.len();
     let also = st.also_selected.len();
-    let also_clips = st.also_clips.len();
     let mut fx_action: Option<FxAction> = None;
     let mut fx_chain = sel;
     // "Shows on": the outputs, and whether the selection already shows on each.
@@ -84,9 +90,6 @@ pub(crate) fn inspector(ui: &mut egui::Ui, st: &mut State) {
         };
         #[cfg(target_arch = "wasm32")]
         let (beat_pending, beat): (bool, Option<(f32, f32)>) = (false, None);
-        // The clip picked in the grid, when it's on this layer.
-        let clip_slot = st.selected_clip.filter(|(l, _)| *l == sel).map(|(_, c)| c);
-        let mut clip_act: Option<(usize, super::ClipAct)> = None;
         let live = st.comp.layer_live(sel);
         let mut go_live = false;
         let layer = st.comp.layer_mut(sel).unwrap();
@@ -123,31 +126,17 @@ pub(crate) fn inspector(ui: &mut egui::Ui, st: &mut State) {
             ui.horizontal(|ui| {
                 super::layers::show_button(ui, layer);
                 send = outputs_menu(ui, &outs).or(send);
-                crate::ui::text_field(ui, &mut layer.name, "", Some(f32::INFINITY));
+                if crate::ui::text_field(ui, &mut layer.name, "", Some(f32::INFINITY)).changed() {
+                    layer.name_follows_source = Some(false);
+                }
             });
             quick = crate::app::quick_row(ui);
-            if let Some(c) = clip_slot.filter(|c| layer.clips.get(*c).is_some_and(|k| !k.is_empty())) {
-                let k = &layer.clips[c];
-                let is_movie = matches!(k.source, SourceSpec::Movie { path: Some(_), .. });
-                let title = format!("{} Clip {} · column {}", icon::SQUARES_FOUR, k.name, c + 1);
-                crate::ui::section(ui, "inspector_clip", title, true, |ui| {
-                    if also_clips > 0 {
-                        ui.horizontal(|ui| hint(ui, format!("Editing {} clips", also_clips + 1)).on_hover_text(format!("How a press plays, sound and own settings go to all of them. Click a clip without Shift / {} to edit just one.", crate::menu::command_key())));
-                    }
-                    if let Some(a) = super::clip_editor(ui, layer, c, true, is_movie) {
-                        clip_act = Some((c, a));
-                    }
-                    if let Some(k) = layer.clips.get_mut(c).filter(|k| k.id != 0) {
-                        super::dials_section(ui, k.id, &mut k.dials);
-                    }
-                });
-            }
             if also > 0 {
                 ui.horizontal(|ui| hint(ui, format!("Editing {} layers", also + 1)).on_hover_text(format!("Changes here go to all of them (names, sources, clips and effects stay each layer's own). Click a layer without Shift / {} to edit just one.", crate::menu::command_key())));
             }
             ui.separator();
-            let media = LayerMedia { info: info.as_deref(), canvas, position, has_sound, beat_pending, beat, bpm, chapters: st_chapters, reload: Default::default(), text_file: Default::default(), match_beat: Default::default(), inherited, speed_above: true, favorite: Some(favorite), star: Default::default(), numbers };
-            let (fx, seek) = layer_editor(ui, layer, &media, clipboard_len, clip_slot);
+            let media = LayerMedia { info: info.as_deref(), canvas, position, has_sound, beat_pending, beat, bpm, chapters: st_chapters, reload: Default::default(), text_file: Default::default(), match_beat: Default::default(), inherited, speed_above: true, favorite: Some(favorite), star: Default::default(), numbers, shader_categories: &st.explorer.shader_categories };
+            let (fx, seek) = layer_editor(ui, layer, &media, clipboard_len);
             #[cfg(not(target_arch = "wasm32"))]
             if media.text_file.get() {
                 text_file = true;
@@ -168,10 +157,6 @@ pub(crate) fn inspector(ui: &mut egui::Ui, st: &mut State) {
         });
         if go_live {
             st.go_live(sel, ui.input(|i| i.time));
-        }
-        if let Some((c, a)) = clip_act {
-            let now = ui.ctx().input(|i| i.time);
-            super::apply_clip_act(st, sel, c, a, now);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(id) = match_beat {
@@ -211,8 +196,170 @@ pub(crate) fn inspector(ui: &mut egui::Ui, st: &mut State) {
     }
 }
 
+/// A selected slot's own picture and settings. The layer's live source and transport belong to its own inspector.
+fn clip_inspector(ui: &mut egui::Ui, st: &mut State, row: u64, slot: usize) {
+    let Some(layer) = st.comp.layer(row) else { return };
+    let name = layer.name.clone();
+    let canvas = st.comp.layer_canvas(layer);
+    let aspect = (canvas.0 as f32 / canvas.1.max(1) as f32).max(0.01);
+    let preview_aspect = st.aspect();
+    let clip = layer.clips.get(slot).filter(|c| !c.is_empty());
+    let clip_name = clip.map(|c| if c.name.is_empty() { c.source.label() } else { c.name.clone() });
+    let source = clip.map(|c| (c.source.label(), c.source.describe()));
+    let is_movie = clip.is_some_and(|c| matches!(c.source, SourceSpec::Movie { path: Some(_), .. }));
+    let chain = clip.filter(|c| c.id != 0).map(|c| phosphor_engine::clip_own_chain(c.id));
+    let picture = clip.and_then(|clip| {
+        if let Some((key, preview)) = super::clip_grid::generator_preview(clip) {
+            let key = format!("inspector:{key}");
+            let tex = crate::app::preview_lookup(&st.preview_keys, &st.preview_textures, &key);
+            st.preview_wants.push((key, phosphor_engine::PreviewItem::Stage(Box::new(preview)), false));
+            tex.map(|tex| (tex, preview_aspect))
+        } else {
+            let w = 480;
+            let h = (w as f32 / aspect).round().clamp(1.0, 1920.0) as u32;
+            super::clip_grid::clip_still(&mut st.thumbs, ui.ctx(), clip, (w, h)).or_else(|| {
+                if layer.active_slot() == Some(slot) {
+                    st.layer_textures.get(&row).map(|(tex, _)| (*tex, aspect))
+                } else if let SourceSpec::Feed { id, .. } = clip.source {
+                    let tex = if id == MASTER_ID { st.texture } else { st.layer_textures.get(&id).map(|(tex, _)| *tex) };
+                    tex.map(|tex| (tex, preview_aspect))
+                } else {
+                    None
+                }
+            })
+        }
+    });
+    let count = st.also_clips.len() + 1;
+    let clipboard_len = st.fx_clipboard.len();
+    let mut show_layer = false;
+    let mut action = None;
+    let mut fx_action = None;
+    crate::ui::column_scroll(ui).id_salt(("inspector_clip", row, slot)).auto_shrink(false).show(ui, |ui| {
+        crate::ui::toolbar(ui, |ui| {
+            show_layer = crate::ui::command(ui, label(icon::STACK, &name)).on_hover_text("Show this layer's controls").clicked();
+            hint(ui, format!("Column {}", slot + 1));
+        });
+        if let Some(name) = &clip_name {
+            crate::ui::heading(ui, name);
+            let w = ui.available_width().min(360.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, w / aspect.max(0.25)), Sense::hover());
+            ui.painter().rect_filled(rect, 4.0, crate::theme::PICTURE_BG);
+            if let Some((tex, aspect)) = picture {
+                paint_texture(ui.painter(), tex, fit_rect(rect, aspect));
+            }
+        } else {
+            crate::ui::empty_note(ui, "Empty clip slot");
+        }
+        if let Some((label, detail)) = source {
+            hint(ui, label).on_hover_text(detail);
+        }
+        if count > 1 {
+            hint(ui, format!("Editing {count} clips"));
+        }
+        if let Some(layer) = st.comp.layer_mut(row) {
+            // (Its name, opacity and blend mode first, so they're in view.)
+            action = super::clip_editor(ui, layer, slot, clip_name.is_some(), is_movie);
+            clip_source_settings(ui, layer, slot);
+            if let Some(clip) = layer.clips.get_mut(slot).filter(|c| !c.is_empty() && c.id != 0) {
+                super::dials_section(ui, clip.id, &mut clip.dials);
+            }
+        }
+        if let Some(chain) = chain && let Some(effects) = st.comp.effects_mut(chain) {
+            let top = ui.cursor().min;
+            fx_action = super::effects::effects_list(ui, "Clip effects", "Effects added here play with this clip.", effects, clipboard_len);
+            reveal_if_asked(ui, top);
+        }
+    });
+    if show_layer {
+        st.selected_clip = None;
+        st.also_clips.clear();
+    }
+    if let Some(action) = action {
+        super::apply_clip_act(st, row, slot, action);
+    }
+    if let (Some(chain), Some(action)) = (chain, fx_action) {
+        apply_fx_action(st, chain, action);
+    }
+}
+
+/// A selected clip's own picture settings, edited without playing it: a generator's parameters, or a movie's speed,
+/// direction, section and BPM sync (saved with the clip, so they come back whenever it plays). While the clip is the
+/// one on its layer, the change goes to the layer too, so you see it at once.
+fn clip_source_settings(ui: &mut egui::Ui, layer: &mut LayerState, slot: usize) {
+    let playing = layer.active_slot() == Some(slot);
+    let current = layer.clip_settings();
+    let Some(clip) = layer.clips.get_mut(slot).filter(|c| !c.is_empty()) else { return };
+    match &clip.source {
+        SourceSpec::Generator(id) => {
+            let Some(desc) = shaders::generator(id) else { return };
+            crate::ui::heading(ui, format!("Generator · {}", desc.name));
+            if clip.generator_values.len() < desc.params.len() {
+                let defaults = desc.defaults();
+                let have = clip.generator_values.len();
+                clip.generator_values.extend_from_slice(&defaults[have.min(defaults.len())..]);
+            }
+            let (values, mods) = (clip.generator_values.clone(), clip.mods.clone());
+            for (i, p) in desc.params.iter().enumerate() {
+                param_slider(ui, &mut clip.generator_values, &mut clip.mods, i, p, None);
+            }
+            if playing && (clip.generator_values != values || clip.mods != mods) {
+                (layer.generator_values, layer.generator_mods) = (clip.generator_values.clone(), clip.mods.clone());
+            }
+            ui.separator();
+        }
+        SourceSpec::Movie { path: Some(_), .. } => {
+            crate::ui::heading(ui, "Playback");
+            // Shown: what it keeps, or (not kept yet) how it would play; any change makes it keep them.
+            let mut s = clip.own.clone().unwrap_or(current);
+            let before = s.clone();
+            ui.add_enabled_ui(s.sync_beats <= 0.0, |ui| {
+                Level::range(&mut s.rate, 0.1, 4.0, "Speed").log().default(1.0).show(ui);
+            });
+            ui.horizontal_wrapped(|ui| {
+                choice_buttons(ui, &mut s.direction, |_, _| {});
+            });
+            ui.horizontal(|ui| {
+                Level::percent(&mut s.loop_in, "In").show(ui);
+            });
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(s.loop_beats <= 0.0, |ui| Level::percent(&mut s.loop_out, "Out").default(1.0).show(ui));
+            });
+            if (s.loop_in, s.loop_out) != (before.loop_in, before.loop_out) {
+                s.loop_in = s.loop_in.min(s.loop_out - 0.01).max(0.0);
+            }
+            crate::ui::field(ui, "Beat loop", |ui| {
+                let beats = if s.loop_beats > 0.0 { format!("{} beats", s.loop_beats) } else { "Off".into() };
+                crate::ui::dropdown(ui, ("clip_loop_beats", layer.id, slot), 80.0).selected_text(beats).show_ui(ui, |ui| {
+                    crate::ui::pick_value(ui, &mut s.loop_beats, 0.0, "Off (use Out)");
+                    for b in [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+                        crate::ui::pick_value(ui, &mut s.loop_beats, b, format!("{b} beats"));
+                    }
+                }).response.on_hover_text("Loop a number of beats from In, at the current tempo");
+            });
+            crate::ui::toolbar(ui, |ui| {
+                let mut sync = s.sync_beats > 0.0;
+                if toggle(ui, &mut sync, label(icon::METRONOME, "BPM sync")).on_hover_text("Stretch the clip (or its loop) to a number of beats; it speeds up and slows down with the tempo").changed() {
+                    s.sync_beats = if sync { 16.0 } else { 0.0 };
+                }
+                if sync {
+                    guarded!(ui, s.sync_beats, egui::DragValue::new(&mut s.sync_beats).range(1.0..=256.0).speed(0.1).suffix(" beats"));
+                }
+            });
+            if s != before {
+                clip.own = Some(s.clone());
+                if playing {
+                    layer.apply_clip_settings(&s);
+                }
+            }
+            ui.separator();
+        }
+        _ => {}
+    }
+}
+
 /// What a layer's movie is doing, for `layer_editor` (read before the layer is borrowed).
 pub(crate) struct LayerMedia<'a> {
+    pub shader_categories: &'a ShaderCategories,
     pub info: Option<&'a str>,
     /// The canvas the layer is placed on (Transform shows position in its pixels).
     pub canvas: (u32, u32),
@@ -252,9 +399,8 @@ pub(crate) fn number_choices(comp: &phosphor_engine::Composition) -> Vec<(u64, S
 /// Everything about one layer below its name: generator / text settings, fade style, movie playback, transform
 /// and effect chain (Inspector, and each column of the Layer Windows panel). Returns an effect-chain action and a
 /// seek the caller carries out.
-/// The effects action comes with the chain it's for (the layer's, its playing clip's `clip_chain`, or the picked
-/// clip's own `clip_own_chain`). `clip` = the clip picked in the grid, when it's on this layer.
-pub(crate) fn layer_editor(ui: &mut egui::Ui, layer: &mut LayerState, media: &LayerMedia, clipboard_len: usize, clip: Option<usize>) -> (Option<(u64, FxAction)>, Option<f64>) {
+/// The effects action comes with the chain it's for (the layer's or its playing clip's `clip_chain`).
+pub(crate) fn layer_editor(ui: &mut egui::Ui, layer: &mut LayerState, media: &LayerMedia, clipboard_len: usize) -> (Option<(u64, FxAction)>, Option<f64>) {
     let (info, position, has_sound) = (media.info, media.position, media.has_sound);
     let mut seek_to: Option<f64> = None;
     source_line(ui, layer, media);
@@ -325,7 +471,7 @@ pub(crate) fn layer_editor(ui: &mut egui::Ui, layer: &mut LayerState, media: &La
         crate::ui::field(ui, "Fade style", |ui| {
             let width = (ui.available_width() - 60.0).clamp(80.0, 120.0);
             choice_combo(ui, ("trans", layer.id), &mut layer.transition_kind, width, false);
-            if transition_effect_combo(ui, ("trans_fx", layer.id), layer.transition_kind, &mut layer.transition_effect) {
+            if transition_effect_combo(ui, ("trans_fx", layer.id), layer.transition_kind, &mut layer.transition_effect, media.shader_categories) {
                 layer.transition_values.clear();
             }
             help(ui, "The fade time and Cut / Fade are in the Clips panel's Launch settings.");
@@ -529,8 +675,14 @@ pub(crate) fn layer_editor(ui: &mut egui::Ui, layer: &mut LayerState, media: &La
             }
             ui.separator();
         }
+    if !layer.is_data() {
+        ui.horizontal(|ui| {
+            Level::percent(&mut layer.beat_pulse, "Beat pulse").max(0.5).default(0.0)
+                .tip("Zooms the picture on each beat of the BPM clock. 0% turns it off.").show(ui);
+        });
+    }
     transform_editor(ui, layer, media.canvas);
-    mixer_editor(ui, layer);
+        mixer_editor(ui, layer, media.shader_categories);
     ui.separator();
     // Effects that also act on this layer from above its own chain (they don't show in the list below).
     if !media.inherited.is_empty() {
@@ -557,20 +709,8 @@ pub(crate) fn layer_editor(ui: &mut egui::Ui, layer: &mut LayerState, media: &La
             }
         });
     }
-    // The playing clip's (or file's) own effects: they come and go with it, before the layer's. A clip picked in
-    // the grid that isn't the playing one shows its own instead: what it brings when it plays.
+    // The playing clip's (or file's) own effects come before the layer's.
     let mut action = None;
-    let picked = clip.filter(|c| layer.clips.get(*c).is_some_and(|k| !k.is_empty() && layer.clip_effects_from != phosphor_engine::EffectsOwner::Clip(k.id)));
-    if let Some(c) = picked {
-        let heading = format!("Clip effects: {} (when it plays)", layer.clips[c].name);
-        let own = phosphor_engine::clip_own_chain(layer.clips[c].id);
-        let top = ui.cursor().min;
-        if let Some(a) = super::effects::effects_list(ui, &heading, "Effects added here belong to this clip: they come in whenever it plays, on any layer, before the layer's effects below.", &mut layer.clips[c].effects, clipboard_len) {
-            action = Some((own, a));
-        }
-        reveal_if_asked(ui, top);
-        ui.separator();
-    }
     let clip_chain = match &layer.clip_effects_from {
         phosphor_engine::EffectsOwner::Clip(_) => Some(("Clip effects", "Effects added here belong to the clip: they come back whenever it plays, on any layer. The layer's effects below stay on the layer.")),
         phosphor_engine::EffectsOwner::File(_) => Some(("File effects", "Effects added here belong to this file: they come back whenever it plays, on any layer or clip made from it. The layer's effects below stay on the layer.")),
@@ -690,7 +830,7 @@ pub(crate) fn source_line(ui: &mut egui::Ui, layer: &LayerState, media: &LayerMe
 
 /// "Blend shader": blend the layer onto the layers below with your own blend shader (`// @kind blend`) or an FFGL
 /// mixer instead of its blend mode, and its settings. Only shown when there are some.
-fn mixer_editor(ui: &mut egui::Ui, layer: &mut LayerState) {
+fn mixer_editor(ui: &mut egui::Ui, layer: &mut LayerState, categories: &ShaderCategories) {
     let mixers = shaders::all_mixers();
     if mixers.is_empty() {
         return;
@@ -704,9 +844,9 @@ fn mixer_editor(ui: &mut egui::Ui, layer: &mut LayerState) {
         let mut pick = layer.mixer.clone();
         crate::ui::dropdown(ui, ("mixer_pick", layer.id), 200.0).selected_text(current.map_or("None (blend mode)", |d| d.name)).show_ui(ui, |ui| {
             crate::ui::pick_value(ui, &mut pick, None, "None (blend mode)");
-            for d in &mixers {
+            categories.for_each_grouped(ui, &mixers, |ui, d| {
                 crate::ui::pick_value(ui, &mut pick, Some(d.id.to_string()), d.name);
-            }
+            });
         });
         if pick != layer.mixer {
             layer.mixer_values = pick.as_deref().and_then(shaders::mixer).map(|d| d.defaults()).unwrap_or_default();
@@ -883,15 +1023,14 @@ pub(crate) fn zone_requests(ctx: &egui::Context, st: &mut State) {
     }
 }
 
-/// Edits a text layer: the words, font (searchable list of built-in and installed fonts), size, color,
-/// alignment, outline, line spacing and wrapping. Changes redraw the layer in the background.
+/// Edits a text layer's words and typography. Changes redraw the layer in the background.
 /// Returns true when "From a file…" was pressed (the caller opens the file dialog).
 pub(crate) fn text_editor(ui: &mut egui::Ui, style: &mut phosphor_engine::TextStyle, id: u64, numbers: &[(u64, String)]) -> bool {
     let mut from_file = false;
     use phosphor_engine::TextAlign;
     ui.add(egui::TextEdit::multiline(&mut style.text).desired_rows(3).desired_width(f32::INFINITY).hint_text("Type your text (Enter for a new line)"));
     let fonts = crate::text::fonts();
-    // (Font, color and alignment wrap in a narrow Inspector.)
+    // Font and alignment wrap in a narrow Inspector.
     crate::ui::toolbar(ui, |ui| {
         crate::ui::dropdown(ui, ("font", id), 170.0).selected_text(crate::text::font_name(&style.font)).height(320.0).show_ui(ui, |ui| {
             let (q, _) = crate::ui::search_field(ui, ("font", id), "Search fonts", 180.0);
@@ -899,12 +1038,6 @@ pub(crate) fn text_editor(ui: &mut egui::Ui, style: &mut phosphor_engine::TextSt
                 crate::ui::pick_value(ui, &mut style.font, f.id.clone(), &f.name);
             }
         });
-        let mut rgb = [style.color[0], style.color[1], style.color[2]].map(|v| v as f32 / 255.0);
-        if crate::ui::colour_button(ui, &mut rgb) {
-            for k in 0..3 {
-                style.color[k] = (rgb[k] * 255.0).round() as u8;
-            }
-        }
         let aligns = [(TextAlign::Left, icon::TEXT_ALIGN_LEFT.to_string()), (TextAlign::Center, icon::TEXT_ALIGN_CENTER.to_string()), (TextAlign::Right, icon::TEXT_ALIGN_RIGHT.to_string())];
         segmented(ui, &mut style.align, &aligns, |_, r, a| {
             r.clone().on_hover_text(match a {
@@ -927,6 +1060,20 @@ pub(crate) fn text_editor(ui: &mut egui::Ui, style: &mut phosphor_engine::TextSt
                 });
             });
         }
+    }
+    for (label, color) in [("Fill color", &mut style.color[..3]), ("Outline color", &mut style.outline_color[..])] {
+        crate::ui::field(ui, label, |ui| {
+            let mut rgb = [color[0], color[1], color[2]].map(|v| v as f32 / 255.0);
+            if crate::ui::colour_button(ui, &mut rgb) {
+                for (channel, value) in color.iter_mut().zip(rgb) {
+                    *channel = (value * 255.0).round() as u8;
+                }
+            }
+        });
+    }
+    let mut opacity = style.color[3] as f32 / 255.0;
+    if Level::percent(&mut opacity, "Fill opacity").tip("Set to 0% to see through the letters and keep the outline").show(ui).changed() {
+        style.color[3] = (opacity * 255.0).round() as u8;
     }
     // Size, outline, line spacing: controls of their own (mappable, keyable on the timeline, OSC).
     for (i, part) in phosphor_engine::TextStyle::PARTS.iter().enumerate() {
@@ -1123,7 +1270,7 @@ fn transition_settings(ui: &mut egui::Ui, layer: &mut LayerState) {
 
 /// Picks what a fade uses: the effect a "Through an effect" fade runs both pictures through, or the shader of a
 /// "Shader transition" (cube, doorway, morph…). Returns true when it changed. Other styles: nothing to pick.
-pub(crate) fn transition_effect_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, kind: phosphor_engine::TransitionKind, effect: &mut String) -> bool {
+pub(crate) fn transition_effect_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, kind: phosphor_engine::TransitionKind, effect: &mut String, categories: &ShaderCategories) -> bool {
     use phosphor_engine::{TransitionKind, shaders};
     let (list, current, empty) = match kind {
         TransitionKind::Effect => (shaders::all_effects(), shaders::effect(effect).map(|d| d.name), "Pick an effect"),
@@ -1135,10 +1282,17 @@ pub(crate) fn transition_effect_combo(ui: &mut egui::Ui, id: impl std::hash::Has
         if list.is_empty() {
             crate::ui::empty_note(ui, "No shader transitions found (they come with the ISF collection).");
         }
-        for d in list {
+        let mut pick = |ui: &mut egui::Ui, d: &shaders::ShaderDesc| {
             if crate::ui::pick_item(ui, d.id == effect.as_str(), d.name).clicked() {
                 *effect = d.id.to_string();
                 changed = true;
+            }
+        };
+        if kind == TransitionKind::Shader {
+            categories.for_each_grouped(ui, &list, pick);
+        } else {
+            for d in list {
+                pick(ui, d);
             }
         }
     });

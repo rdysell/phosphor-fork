@@ -129,6 +129,17 @@ impl PhosphorApp {
                         st.notice = Some(crate::ui::plural(paths.len(), "{0} file added to \"{1}\"", "{0} files added to \"{1}\"").replace("{1}", &c));
                     }
                 }
+                Purpose::MediaArchive => {
+                    if let Some(p) = paths.first() {
+                        st.notice = Some(match crate::archive::watched_problem(p, &st.folders.folders) {
+                            Some(problem) => crate::ui::notice::problem(problem),
+                            None => {
+                                st.media_view.archive = Some(p.to_string_lossy().into_owned());
+                                format!("Deleted media files now go to \"{}\"", name_of(p))
+                            }
+                        });
+                    }
+                }
                 Purpose::WatchFolder => {
                     // A watched folder is a collection (like a VDMX media bin page): named after the folder, every
                     // clip in it and new ones as they arrive, ready to Play on a layer.
@@ -270,7 +281,7 @@ impl PhosphorApp {
                         let path = p.to_string_lossy().to_string();
                         phosphor_engine::mapping::forget_obj(&path);
                         if let Some(l) = st.comp.layer_mut(id) {
-                            l.source = crate::models::source(&path);
+                            l.replace_source(crate::models::source(&path));
                         }
                         st.notice = Some(match phosphor_engine::mapping::obj_mesh(&path).as_ref() {
                             Ok(mesh) => format!("{}: {} triangles as points (draw them with Points: Dots, Lines or Mesh, Read: In order)", name_of(p), mesh.tris.len()),
@@ -531,6 +542,7 @@ impl PhosphorApp {
 
     /// Files and folders dropped from the Finder:
     /// - onto a clip cell: they fill that row from there (the grid grows);
+    /// - into the Layers list: the new layer goes at the closest insertion line;
     /// - one file elsewhere: it plays on the selected layer (or a new one);
     /// - several files or a folder elsewhere: one new layer with them as its clips, the first playing.
     ///
@@ -602,8 +614,13 @@ impl PhosphorApp {
             }
         }
         let items: Vec<(String, phosphor_engine::SourceSpec)> = files.iter().map(|(name, path)| (media::clip_name(name), media::spec_for(name, path.clone()))).collect();
+        let point = drop_point(ctx);
+        let cell = point.and_then(|p| st.clip_cells.iter().find(|(r, ..)| r.contains(p)).map(|(_, l, s)| (*l, *s)));
+        let insertion = point.and_then(|p| crate::panels::layer_file_drop(ctx, p));
         // A track dropped in with no audio input open: listen to the clips, so the visuals follow it right away.
-        if files.iter().any(|(name, _)| media::is_sound_file(name)) && !st.audio.is_open() && !st.audio.is_clips() && st.audio.current().is_none() {
+        if (insertion.is_none() || cell.is_some())
+            && files.iter().any(|(name, _)| media::is_sound_file(name)) && !st.audio.is_open() && !st.audio.is_clips() && st.audio.current().is_none()
+        {
             st.audio.use_clips();
             st.notice = Some("Audio source set to Clip sound: the visuals follow what you play (Audio panel to change)".into());
         }
@@ -629,16 +646,30 @@ impl PhosphorApp {
             st.notice = Some(format!("{made} slice{} added where you dropped", if made == 1 { "" } else { "s" }));
             return;
         }
-        let cell = drop_point(ctx).and_then(|p| st.clip_cells.iter().find(|(r, ..)| r.contains(p)).map(|(_, l, s)| (*l, *s)));
         if let Some((layer, slot)) = cell {
             let n = st.comp.place_clips(layer, slot, items);
             #[cfg(not(target_arch = "wasm32"))]
             st.auto_match_new(layer, slot, n);
             st.selected = Some(layer);
             st.notice = Some(format!("{n} clip{} added to the row (also in Media, under Added files)", if n == 1 { "" } else { "s" }));
+        } else if let Some(at) = insertion {
+            let Some(layer) = at.add_staged(st) else { return };
+            if items.len() == 1 {
+                let (name, spec) = items.into_iter().next().unwrap();
+                #[cfg(not(target_arch = "wasm32"))]
+                st.auto_match_source(layer, &spec);
+                st.comp.set_layer_source(layer, spec, Vec::new(), name, now as f32);
+            } else {
+                let n = st.comp.place_clips(layer, 0, items);
+                #[cfg(not(target_arch = "wasm32"))]
+                st.auto_match_new(layer, 0, n);
+                st.clip_page = 0;
+                st.comp.trigger_clip(layer, 0, now as f32);
+                st.notice = Some(format!("Staged a new layer with {n} clips"));
+            }
         } else if files.len() == 1 {
             let target = match st.selected {
-                Some(id) if st.comp.layers.iter().any(|l| l.id == id) => id,
+                Some(id) if st.comp.layer(id).is_some() => id,
                 _ => st.add_layer(),
             };
             let (name, path) = files[0].clone();

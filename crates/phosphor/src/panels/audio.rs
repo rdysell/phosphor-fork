@@ -7,7 +7,7 @@ pub(crate) fn audio(ui: &mut egui::Ui, st: &mut State) {
     sound_out(ui, &mut st.comp);
     ui.separator();
     let State { audio, notice, mod_inputs, clock, .. } = st;
-    let follow_audio = &mut clock.follow_audio;
+    let mut follow_audio = clock.follow_audio;
     crate::ui::toolbar(ui, |ui| {
         let current = audio.current().unwrap_or("Default input").to_string();
         crate::ui::dropdown(ui, "audio_device", 220.0).selected_text(current).show_ui(ui, |ui| {
@@ -108,7 +108,7 @@ pub(crate) fn audio(ui: &mut egui::Ui, st: &mut State) {
     ui.horizontal(|ui| {
         crate::ui::heading(ui, format!("{} Beat detector", icon::HEARTBEAT));
         let an = audio.analysis();
-        beat_readout(ui, &an, mod_inputs.audio_beat, *follow_audio, 18.0);
+        beat_readout(ui, &an, mod_inputs.audio_beat, follow_audio, 18.0);
         if an.bpm > 0.0 {
             hint(ui, format!("{:.0}% steady", an.confidence * 100.0));
         } else {
@@ -119,8 +119,11 @@ pub(crate) fn audio(ui: &mut egui::Ui, st: &mut State) {
         Level::range(&mut audio.beats.sensitivity, 1.1, 3.0, "Kick threshold").default(1.5).target(ControlTarget::App(phosphor_engine::AppControl::KickThreshold)).tip("Lower catches softer kicks; higher ignores everything but strong hits").show(ui);
     });
     crate::ui::toolbar(ui, |ui| {
-        let r = toggle(ui, follow_audio, label(icon::METRONOME, "Follow audio"))
+        let r = toggle(ui, &mut follow_audio, label(icon::METRONOME, "Follow audio"))
             .on_hover_text("Lock Phosphor's tempo and beat to the music, so On beat / On bar launches land on the kick");
+        if r.changed() {
+            clock.set_audio_follow(follow_audio);
+        }
         map_menu(ui, &r, ControlTarget::App(phosphor_engine::AppControl::FollowAudio));
         help(ui, &format!("Press {} next to any slider to drive it with these signals or an LFO (Audio beat = the kick).", icon::WAVE_SINE));
     });
@@ -192,13 +195,13 @@ pub(crate) fn beat_readout(ui: &mut egui::Ui, an: &crate::audio::AudioAnalysis, 
     if an.bpm <= 0.0 {
         return light.on_hover_text("Beat detector: listening for a beat in the sound (choose what it hears in the Audio panel)");
     }
-    let words = egui::RichText::new(format!("{:.1} BPM", an.bpm)).monospace();
+    let words = egui::RichText::new(format!("Audio {:.1} BPM", an.bpm)).monospace();
     let words = if size < 16.0 { words.small() } else { words };
     let r = ui.add(egui::Label::new(words).sense(Sense::click())) | light;
     let steady = format!("{:.0}% steady", an.confidence * 100.0);
     r.on_hover_text(if following {
-        format!("Beat detector: the music is at {:.1} BPM ({steady}). Phosphor's tempo and beat follow it, so On beat / On bar launches land on the kick.", an.bpm)
+        format!("Audio input estimate: {:.1} BPM ({steady}). AUTO uses steady detections to set the clock.", an.bpm)
     } else {
-        format!("Beat detector: the music is at {:.1} BPM ({steady}). AUTO is off, so Phosphor keeps its own tempo.", an.bpm)
+        format!("Audio input estimate: {:.1} BPM ({steady}). AUTO is off.", an.bpm)
     })
 }

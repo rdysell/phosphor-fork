@@ -16,6 +16,8 @@ pub enum Purpose {
     LaserOnion(u64),
     ImportFiles,
     WatchFolder,
+    /// The folder Media › Delete moves files to.
+    MediaArchive,
     OpenProject,
     SaveProject,
     SaveSnapshot,

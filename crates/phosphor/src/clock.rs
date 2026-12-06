@@ -11,16 +11,17 @@ pub struct Clock {
     anchor: f64,
     taps: Vec<f64>,
     last_beat: i64,
+    last_audio_lock: Option<f64>,
     /// Which beat of the bar carries the accent (audio follow).
     pub downbeat: Downbeat,
     /// Beat one was set by hand (Resync): following audio keeps the tempo and the grid on the kicks, but no longer
     /// moves the bar to the loudest beat.
-    pub bar_by_hand: bool,
+    bar_by_hand: bool,
 }
 
 impl Clock {
     pub fn new(bpm: f32) -> Self {
-        Self { bpm, follow_audio: true, follow_midi: true, anchor: 0.0, taps: Vec::new(), last_beat: 0, downbeat: Downbeat::default(), bar_by_hand: false }
+        Self { bpm, follow_audio: true, follow_midi: true, anchor: 0.0, taps: Vec::new(), last_beat: 0, last_audio_lock: None, downbeat: Downbeat::default(), bar_by_hand: false }
     }
 
     pub fn beats(&self, now: f64) -> f64 {
@@ -37,41 +38,82 @@ impl Clock {
         (self.beats(now).floor().rem_euclid(4.0)) as usize
     }
 
-    /// True on the first frame of a new beat. Call once per frame.
-    pub fn tick(&mut self, now: f64) -> bool {
+    /// Beat and bar boundaries crossed since the last frame.
+    pub fn tick(&mut self, now: f64) -> (bool, bool) {
         let beat = self.beats(now).floor() as i64;
-        let crossed = beat != self.last_beat;
-        self.last_beat = beat;
+        let crossed = (beat > self.last_beat, beat.div_euclid(4) > self.last_beat.div_euclid(4));
+        if beat > self.last_beat || beat < self.last_beat - 1 {
+            self.last_beat = beat;
+        }
         crossed
     }
 
-    /// Registers a tap; three or more taps within 2 s set the tempo and realign beat zero.
+    /// Three taps lock a manual tempo. Keep the last four intervals while the taps continue.
     pub fn tap(&mut self, now: f64) {
-        self.taps.retain(|t| now - *t < 2.0);
-        self.taps.push(now);
-        if self.taps.len() >= 3 {
-            let span = self.taps.last().unwrap() - self.taps[0];
-            let interval = span / (self.taps.len() - 1) as f64;
-            if interval > 0.1 {
-                self.bpm = (60.0 / interval) as f32;
+        if let Some(last) = self.taps.last() {
+            let gap = now - last;
+            if gap < 0.2 {
+                return;
+            }
+            if gap > 1.5 {
+                self.taps.clear();
             }
         }
-        self.anchor = now;
-        self.last_beat = 0;
+        self.taps.push(now);
+        if self.taps.len() > 5 {
+            self.taps.remove(0);
+        }
+        if self.taps.len() >= 3 {
+            let interval = (now - self.taps[0]) / (self.taps.len() - 1) as f64;
+            self.bpm = (60.0 / interval) as f32;
+            self.set_audio_follow(false);
+            self.resync(now);
+        }
     }
 
-    /// Called on each detected audio beat when following audio: eases the tempo toward the
-    /// detected BPM and pulls the beat grid onto the kick.
-    pub fn on_audio_beat(&mut self, now: f64, bpm: f32, confidence: f32) {
+    pub fn set_audio_follow(&mut self, follow: bool) {
+        if follow != self.follow_audio {
+            self.follow_audio = follow;
+            self.last_audio_lock = None;
+            if follow {
+                self.taps.clear();
+                self.bar_by_hand = false;
+                self.downbeat = Downbeat::default();
+            }
+        }
+    }
+
+    /// Change the tempo by hand while keeping the current beat position.
+    pub fn set_tempo(&mut self, now: f64, bpm: f32) {
+        let beats = self.beats(now);
+        self.bpm = bpm;
+        self.set_beats(now, beats);
+        self.set_audio_follow(false);
+        self.taps.clear();
+    }
+
+    /// Acquires the grid on a confident kick, then tracks small phase errors. An isolated
+    /// off-grid hit cannot pull a stable grid away from the music.
+    pub fn on_audio_beat(&mut self, now: f64, bpm: f32, confidence: f32, bass: f32) {
         if !self.follow_audio || confidence < 0.6 || bpm <= 0.0 {
             return;
         }
-        self.bpm += (bpm - self.bpm) * 0.35;
         let beats = self.beats(now);
         let target = beats.round();
-        // Shift beat zero so `now` lands on the nearest whole beat (halfway each time, no jumps).
-        let error_secs = (beats - target) * 60.0 / self.bpm.max(1.0) as f64;
-        self.anchor += error_secs * 0.5;
+        let error = beats - target;
+        let acquiring = self.last_audio_lock.is_none_or(|last| now - last > 3.0 * 60.0 / self.bpm as f64);
+        if !acquiring && error.abs() > 0.2 {
+            return;
+        }
+        self.last_audio_lock = Some(now);
+        if acquiring {
+            self.bpm = bpm;
+            self.set_beats(now, target);
+        } else {
+            self.bpm += (bpm - self.bpm) * 0.35;
+            self.set_beats(now, beats - error * 0.5);
+        }
+        self.on_audio_downbeat(now, bass);
     }
 
     /// Called on each detected audio beat with the bass level at that beat: learns which beat of the bar carries
@@ -89,6 +131,7 @@ impl Clock {
         }
         if let Some(shift) = self.downbeat.observe(index, bass) {
             self.anchor += shift as f64 * 60.0 / self.bpm.max(1.0) as f64;
+            self.last_beat -= shift;
         }
     }
 
@@ -115,6 +158,9 @@ impl Clock {
     /// moving the bar (it used to move it back to the loudest beat a few bars later, undoing Resync).
     pub fn resync(&mut self, now: f64) {
         self.anchor = now;
+        if self.follow_audio {
+            self.last_audio_lock = Some(now);
+        }
         self.downbeat = Downbeat::default();
         self.bar_by_hand = true;
         self.last_beat = 0;
@@ -330,6 +376,66 @@ impl Downbeat {
 #[cfg(test)]
 mod downbeat_tests {
     use super::Downbeat;
+
+    #[test]
+    fn following_audio_changes_spacing_without_jumping_the_beat_count() {
+        let mut clock = super::Clock::new(120.0);
+        let at = 1000.0;
+        let beats = clock.beats(at);
+        clock.on_audio_beat(at, 100.0, 0.9, 0.5);
+        assert!(clock.bpm < 120.0);
+        assert!((clock.beats(at) - beats).abs() < 1e-8);
+    }
+
+    #[test]
+    fn taps_hold_manual_tempo_and_phase_against_audio() {
+        let mut clock = super::Clock::new(197.0);
+        clock.tap(6.0);
+        clock.tap(7.25);
+        assert!(clock.follow_audio);
+        clock.tap(8.5);
+        assert!(!clock.follow_audio);
+        assert_eq!(clock.bpm, 48.0);
+        assert_eq!(clock.beats(8.5), 0.0);
+        clock.on_audio_beat(9.0, 195.0, 1.0, 1.0);
+        assert_eq!(clock.bpm, 48.0);
+        clock.tap(9.7);
+        assert!(clock.bpm > 48.0);
+        clock.set_audio_follow(true);
+        clock.on_audio_beat(12.0, 120.0, 1.0, 1.0);
+        assert_eq!(clock.bpm, 120.0);
+    }
+
+    #[test]
+    fn auto_locks_on_first_confident_kick_and_ignores_an_offbeat_hit() {
+        let mut clock = super::Clock::new(197.0);
+        clock.on_audio_beat(10.21, 100.0, 0.95, 1.0);
+        assert_eq!(clock.bpm, 100.0);
+        let at_kick = clock.beats(10.21);
+        assert!((at_kick - at_kick.round()).abs() < 1e-8);
+        clock.on_audio_beat(10.51, 100.0, 0.95, 1.0);
+        assert!((clock.phase(10.51) - 0.5).abs() < 1e-6);
+        assert!((clock.beats(10.81) - at_kick - 1.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn changing_the_bpm_by_hand_preserves_the_beat() {
+        let mut clock = super::Clock::new(197.0);
+        let now = 145.52;
+        let beats = clock.beats(now);
+        clock.set_tempo(now, 120.0);
+        assert!(!clock.follow_audio);
+        assert!((clock.beats(now) - beats).abs() < 1e-8);
+    }
+
+    #[test]
+    fn a_frame_that_skips_beat_one_still_crosses_the_bar() {
+        let mut clock = super::Clock::new(120.0);
+        assert_eq!(clock.tick(1.75), (true, false));
+        assert_eq!(clock.tick(2.56), (true, true));
+        assert_eq!(clock.tick(2.49), (false, false));
+        assert_eq!(clock.tick(2.59), (false, false));
+    }
 
     /// Following audio with the accent learned on beat 3: Resync makes now beat one, and the learner doesn't put the
     /// bar back where it was on the next kicks.

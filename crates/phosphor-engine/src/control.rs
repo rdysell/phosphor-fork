@@ -21,6 +21,13 @@ pub struct ModInputs {
     pub shared: [(u64, f32); MAX_SHARED],
 }
 
+impl ModInputs {
+    /// Full at the beat, then eases back to zero before the next beat.
+    pub fn beat_pulse(&self) -> f32 {
+        (1.0 - self.beat_phase.clamp(0.0, 1.0)).powi(2)
+    }
+}
+
 /// How many shared modulators a project can have.
 pub const MAX_SHARED: usize = 32;
 
@@ -62,6 +69,7 @@ pub fn source_value(m: &Modulation, inputs: &ModInputs) -> f32 {
             ((octave(cycles) * 4.0 + octave(cycles * 2.0 + 17.0) * 2.0 + octave(cycles * 4.0 + 43.0)) / 7.0).clamp(0.0, 1.0)
         }
         ModSource::Beat => inputs.beat_phase,
+        ModSource::BeatPulse => inputs.beat_pulse(),
         ModSource::Random => random(cycles.floor()),
         ModSource::Steps => m.steps[((phase * 8.0) as usize).min(7)],
         ModSource::Drawn => drawn_wave(&m.steps, phase),

@@ -11,6 +11,8 @@ mod control;
 mod control_prefs;
 mod detect_range;
 mod clip_play;
+mod column_play;
+pub use column_play::ColumnVoice;
 mod clip_fx;
 mod marks;
 pub use marks::*;

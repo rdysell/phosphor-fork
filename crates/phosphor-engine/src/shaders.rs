@@ -791,6 +791,17 @@ pub fn is_external(entry: &str) -> bool {
 }
 
 static CUSTOM_INFO: std::sync::RwLock<Vec<(&'static str, &'static str, &'static str)>> = std::sync::RwLock::new(Vec::new());
+static ISF_ALIASES: std::sync::RwLock<std::collections::BTreeMap<String, String>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Resolves old ISF ids without registering the removed copies in the shader browsers.
+pub fn set_isf_aliases(mut aliases: std::collections::BTreeMap<String, String>) {
+    let targets: std::collections::BTreeSet<_> = aliases.keys().cloned().collect();
+    aliases.retain(|old, target| {
+        !targets.contains(target) && [ISF_EFFECT, ISF_GENERATOR, ISF_TRANSITION]
+            .iter().any(|prefix| old.starts_with(prefix) && target.starts_with(prefix))
+    });
+    *ISF_ALIASES.write().unwrap() = aliases;
+}
 
 /// Category and description for a registered (user or imported) shader.
 pub fn set_custom_info(id: &'static str, category: &'static str, about: &'static str) {
@@ -854,12 +865,32 @@ pub fn unregister_custom(id: &str) {
 }
 
 fn custom(id: &str) -> Option<&'static ShaderDesc> {
-    CUSTOM.read().unwrap().iter().find(|d| d.id == id).copied()
+    let list = CUSTOM.read().unwrap();
+    let direct = list.iter().find(|d| d.id == id).copied();
+    direct.or_else(|| {
+        let aliases = ISF_ALIASES.read().unwrap();
+        let target = aliases.get(id)?;
+        list.iter().find(|d| d.id == target.as_str()).copied()
+    })
 }
 
 /// The user / imported shader registered under `id`, whatever its kind.
 pub fn custom_desc(id: &str) -> Option<&'static ShaderDesc> {
     custom(id)
+}
+
+#[cfg(test)]
+#[test]
+fn an_isf_alias_resolves_without_listing_a_second_shader() {
+    let old = "isftr:alias_test_old";
+    let kept = "isftr:alias_test_kept";
+    let desc = intern_desc(kept, "Kept", "alias_test", &[]);
+    set_isf_aliases([(old.into(), kept.into())].into_iter().collect());
+    register_custom(desc);
+    assert_eq!(transition(old).map(|d| d.id), Some(kept));
+    assert!(!all_transitions().iter().any(|d| d.id == old));
+    unregister_custom(kept);
+    set_isf_aliases(Default::default());
 }
 
 /// Forgets what's kept per entry point (pass plan, audio slots, vertex stage, instances): the entry is gone.

@@ -197,10 +197,12 @@ pub enum Tab {
     Lasers,
     /// The show as songs (bands): the cue groups as a set list with Next song.
     SetList,
+    /// One clip-grid column played privately (the column header's preview button), docked like any panel.
+    ColumnPreview,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 33] = [
+    pub const ALL: [Tab; 34] = [
         Tab::Preview,
         Tab::Stack,
         Tab::Layers,
@@ -235,6 +237,7 @@ impl Tab {
         Tab::Designer,
         // (New panels go at the end: View > Panels and its shortcuts count places in this list.)
         Tab::SetList,
+        Tab::ColumnPreview,
     ];
 
     /// The kind of panel, shown by its tab's color (`theme::Hue`); None = the show itself (preview, layers, clips…).
@@ -284,6 +287,7 @@ impl Tab {
             Tab::Lasers => "Lasers",
             Tab::Scopes => "Scopes",
             Tab::Notes => "Notes",
+            Tab::ColumnPreview => "Column Preview",
             Tab::Timeline => "Timeline",
             Tab::Cues => "Cues",
             Tab::SetList => "Set List",
@@ -479,6 +483,7 @@ pub(crate) fn draw_tab(ui: &mut egui::Ui, st: &mut State, tab: Tab) {
             help(ui, "Online libraries work in the Mac, Windows and Linux apps.");
         }
         Tab::Notes => notes_panel(ui, st),
+        Tab::ColumnPreview => crate::app::column_preview_panel(ui, st),
         Tab::Designer => designer::designer_panel(ui, st),
         Tab::Timeline => timeline::timeline_panel(ui, st),
         // (Panels with no scrolling of their own scroll here, so nothing is hidden when they're short.)

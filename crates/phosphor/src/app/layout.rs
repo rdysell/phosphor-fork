@@ -123,6 +123,28 @@ impl PhosphorApp {
         }
     }
 
+    /// A column preview started: its panel where you docked it, brought to the front; not open, or docked behind the
+    /// Clips panel (it would cover the grid you're playing from), a floating window you can dock.
+    pub(crate) fn show_column_preview(&mut self) {
+        let tab = Tab::ColumnPreview;
+        if self.detached.contains(&tab) {
+            return;
+        }
+        if let Some(path) = self.dock.find_tab(&tab) {
+            let with_grid = self.dock.find_tab(&Tab::Clips).is_some_and(|g| (g.surface, g.node) == (path.surface, path.node));
+            if !with_grid {
+                let _ = self.dock.set_active_tab(path);
+                return;
+            }
+            // (Behind the grid it would never show: it comes out to float beside it.)
+            self.dock.remove_tab(path);
+        }
+        let at = self.dock.add_window(vec![tab]);
+        if let Some(w) = self.dock.get_window_state_mut(at) {
+            w.set_position(egui::pos2(360.0, 140.0)).set_size(egui::vec2(480.0, 320.0));
+        }
+    }
+
     /// Brings a panel to the front, reopening it if it was closed.
     pub(crate) fn show_tab(&mut self, tab: Tab) {
         if self.detached.contains(&tab) {

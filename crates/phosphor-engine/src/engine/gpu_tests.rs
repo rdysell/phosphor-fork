@@ -30,6 +30,135 @@ fn middle(engine: &mut Engine, comp: &Composition) -> [u8; 4] {
     [px[i], px[i + 1], px[i + 2], px[i + 3]]
 }
 
+#[test]
+fn a_column_replaces_a_direct_source_in_the_master_picture() {
+    let Some(mut engine) = test_engine() else { return };
+    let mut comp = Composition { width: 32, height: 18, ..Default::default() };
+    comp.launch.fade = false;
+    let loose = comp.add_layer();
+    loose.set_generator("solid");
+    loose.generator_values = vec![1.0, 0.0, 0.0];
+    let row = comp.add_layer().id;
+    comp.place_clips(row, 2, vec![("Green".into(), SourceSpec::Generator("solid".into()))]);
+    comp.layer_mut(row).unwrap().clips[2].generator_values = vec![0.0, 1.0, 0.0];
+    let red = middle(&mut engine, &comp);
+    assert!(red[0] > 240 && red[1] < 15, "{red:?}");
+
+    comp.trigger_column(2, 0.0);
+    let green = middle(&mut engine, &comp);
+    assert!(green[0] < 15 && green[1] > 240 && green[2] < 15, "{green:?}");
+}
+
+#[test]
+fn columns_on_the_same_row_mix_and_stop_independently() {
+    let Some(mut engine) = test_engine() else { return };
+    let mut comp = Composition { width: 32, height: 18, ..Default::default() };
+    comp.launch.fade = false;
+    let row = comp.add_layer().id;
+    comp.place_clips(row, 1, ["Red", "Green", "Blue"].into_iter().map(|name| (name.into(), SourceSpec::Generator("solid".into()))).collect());
+    let row_state = comp.layer_mut(row).unwrap();
+    row_state.blend = crate::BlendMode::Add;
+    for (clip, rgb) in row_state.clips[1..].iter_mut().zip([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) {
+        clip.generator_values = rgb.to_vec();
+    }
+
+    comp.trigger_column(2, 0.0);
+    comp.trigger_column(1, 0.0);
+    comp.trigger_column(3, 0.0);
+    let white = middle(&mut engine, &comp);
+    assert!(white[..3].iter().all(|&v| v > 240), "{white:?}");
+
+    comp.trigger_column(1, 0.0);
+    let cyan = middle(&mut engine, &comp);
+    assert!(cyan[0] < 15 && cyan[1] > 240 && cyan[2] > 240, "{cyan:?}");
+
+    comp.trigger_column(2, 0.0);
+    let blue = middle(&mut engine, &comp);
+    assert!(blue[0] < 15 && blue[1] < 15 && blue[2] > 240, "{blue:?}");
+
+    comp.trigger_column(1, 0.0);
+    let magenta = middle(&mut engine, &comp);
+    assert!(magenta[0] > 240 && magenta[1] < 15 && magenta[2] > 240, "{magenta:?}");
+}
+
+#[test]
+fn column_crossfader_mixes_two_clips_on_the_same_row() {
+    let Some(mut engine) = test_engine() else { return };
+    let mut comp = Composition { width: 32, height: 18, fader_curve: crate::FaderCurve::Straight, ..Default::default() };
+    comp.launch.fade = false;
+    let row = comp.add_layer().id;
+    comp.place_clips(row, 0, vec![
+        ("Red".into(), SourceSpec::Generator("solid".into())),
+        ("Blue".into(), SourceSpec::Generator("solid".into())),
+    ]);
+    let layer = comp.layer_mut(row).unwrap();
+    layer.blend = crate::BlendMode::Add;
+    layer.clips[0].generator_values = vec![1.0, 0.0, 0.0];
+    layer.clips[1].generator_values = vec![0.0, 0.0, 1.0];
+    comp.set_column_cross_group(0, crate::CrossGroup::A);
+    comp.set_column_cross_group(1, crate::CrossGroup::B);
+    comp.trigger_column(0, 0.0);
+    comp.trigger_column(1, 0.0);
+
+    comp.crossfader = 0.0;
+    let a = middle(&mut engine, &comp);
+    assert!(a[0] > 240 && a[2] < 15, "{a:?}");
+    comp.crossfader = 0.5;
+    let both = middle(&mut engine, &comp);
+    assert!(both[0] > 60 && both[0] < 240 && both[0].abs_diff(both[2]) < 5, "{both:?}");
+    comp.crossfader = 1.0;
+    let b = middle(&mut engine, &comp);
+    assert!(b[0] < 15 && b[2] > 240, "{b:?}");
+    assert_eq!(comp.playing_columns().collect::<Vec<_>>(), vec![0, 1]);
+}
+
+#[test]
+fn column_preview_uses_its_own_mix_and_can_build_an_unused_shader() {
+    let Some(mut live) = test_engine() else { return };
+    let id = "isfgen:column_preview_only";
+    let entry = "isf_column_preview_only";
+    live.register_lazy(
+        shaders::intern_desc(id, "Preview only", entry, &[]),
+        format!("@fragment fn {entry}(in: VOut) -> @location(0) vec4f {{ return vec4f(1.0, 0.0, 0.0, 1.0); }}"),
+        Default::default(),
+    );
+    let mut comp = Composition { width: 32, height: 18, ..Default::default() };
+    comp.launch.fade = false;
+    let blue = comp.add_layer().id;
+    let red = comp.add_layer().id;
+    let green = comp.add_layer().id;
+    comp.place_clips(blue, 0, vec![("Blue".into(), SourceSpec::Generator("solid".into()))]);
+    comp.place_clips(red, 1, vec![("Red".into(), SourceSpec::Generator(id.into()))]);
+    comp.place_clips(green, 1, vec![("Green".into(), SourceSpec::Generator("solid".into()))]);
+    comp.layer_mut(blue).unwrap().clips[0].generator_values = vec![0.0, 0.0, 1.0];
+    comp.layer_mut(green).unwrap().clips[1].generator_values = vec![0.0, 1.0, 0.0];
+    comp.trigger_column(0, 0.0);
+    let program = middle(&mut live, &comp);
+    assert!(program[0] < 15 && program[1] < 15 && program[2] > 240);
+    let preview = comp.column_preview(1).unwrap();
+    assert_eq!(preview.layers.len(), 2);
+    assert!(preview.outputs.is_empty() && preview.sound_muted);
+    assert!(comp.column_preview(2).is_none());
+    let mut renderer = live.preview_renderer();
+    let ids = preview.used_shader_ids();
+    let start = std::time::Instant::now();
+    loop {
+        live.sync_preview_shaders(&mut renderer, &ids);
+        let pixel = middle(&mut renderer, &preview);
+        if pixel[0] > 240 && pixel[1] > 240 && pixel[2] < 15 {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 5, "column preview did not mix red and green: {pixel:?}");
+        live.collect_compiled();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (_, _, pixels) = live.read_output().unwrap();
+    let i = (18 / 2 * 32 + 32 / 2) * 4;
+    assert_eq!(&pixels[i..i + 4], &program);
+    assert_eq!(comp.playing_columns().collect::<Vec<_>>(), vec![0]);
+    shaders::unregister_custom(id);
+}
+
 /// Hap Q Alpha is straight alpha like every other source: gray 80% at alpha 50% over black = 40% gray (it was
 /// multiplied by alpha twice: 20%).
 #[test]
@@ -1275,6 +1404,31 @@ fn depth_keeps_the_fit() {
     let at = |x: u32| px[((45 * ow + x) * 4) as usize];
     assert!(at(80) > 200, "the middle is the picture");
     assert!(at(10) < 30 && at(150) < 30, "black beside a square picture: {} {}", at(10), at(150));
+}
+
+#[test]
+fn beat_pulse_moves_a_shader_and_a_media_source_on_the_clock() {
+    let Some(mut engine) = test_engine() else { return };
+    let (width, height) = (64, 36);
+    let mut comp = Composition { width, height, ..Default::default() };
+    let mut layer = LayerState { id: 1, beat_pulse: 0.5, ..Default::default() };
+    layer.transform.scale = 0.5;
+    layer.generator_values = vec![1.0, 1.0, 1.0];
+    comp.layers.push(layer);
+    engine.upload_rgba(1, width, height, &vec![255; (width * height * 4) as usize]);
+    let mut at = |comp: &Composition, phase| {
+        engine.render(comp, 4.0, &ModInputs { beat_phase: phase, ..Default::default() });
+        let (_, _, pixels) = engine.read_output().expect("output");
+        pixels[(((height / 2) * width + 12) * 4) as usize]
+    };
+    for source in [SourceSpec::Generator("solid".into()), SourceSpec::Movie { name: "test".into(), path: Some("test.png".into()) }] {
+        comp.layers[0].source = source;
+        comp.layers[0].beat_pulse = 0.5;
+        assert!(at(&comp, 0.0) > 240);
+        assert!(at(&comp, 0.75) < 15);
+        comp.layers[0].beat_pulse = 0.0;
+        assert!(at(&comp, 0.0) < 15);
+    }
 }
 
 /// Transform on MASTER moves the whole output: a white picture scaled to half and moved a quarter right leaves the left

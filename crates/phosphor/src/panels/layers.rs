@@ -46,8 +46,7 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
                 box_width: Some(crate::text::DEFAULT_BOX_WIDTH),
                 ..crate::text::default_style()
             };
-            layer.name = "Text".into();
-            layer.source = SourceSpec::Text(style);
+            layer.replace_source(SourceSpec::Text(style));
             layer.blend = phosphor_engine::BlendMode::Normal;
             st.selected = Some(layer.id);
             st.also_selected.clear();
@@ -57,7 +56,7 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
             add_comp_selected(&mut st.comp, &mut st.selected, &format!("Comp {n}"));
         }
         ui.menu_button(label(icon::DICE_FIVE, "Quick"), |ui| crate::app::layers_quick_menu(ui, st)).response.on_hover_text(format!("Surprise, shuffle, react to the music, fill clips, an instant set (also in the Quick menu; {} = Surprise)", crate::menu::shortcut_of(crate::menu::Action::Quick(crate::app::Quick::Surprise))));
-        help(ui, "Top of the list is the top of the stack · drag a thumbnail to reorder · right-click for more");
+        help(ui, "Drop media, a source or a shader on a layer to replace what it plays, or between layers to stage a new one · drag a layer thumbnail to reorder");
     });
     ui.add_space(2.0);
     let aspect = st.aspect();
@@ -67,6 +66,8 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
     let others = other_comps(&st.comp);
     // (Each layer's media problem, read once: the players are shared with the render thread.)
     let media_errors = st.core.lock().media.errors.clone();
+    let locked = st.controls_locked;
+    let mut insertion = LayerDropZones::new(ui, LayerDropView::Layers);
     let State { comp, selected, also_selected, layer_textures, .. } = st;
     // Shift or Cmd adds a layer to the selection (edits then go to all of them).
     let adding = ui.input(|i| i.modifiers.shift || i.modifiers.command);
@@ -74,19 +75,13 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
     let count = comp.layers.len();
     let mut action = None;
     let mut drop: Option<(u64, u64)> = None;
-    let mut media_drop: Option<(usize, usize)> = None;
-    let mut palette_drop: Option<(u64, crate::explorer::PaletteDrag)> = None;
-    let mut source_drop: Option<(u64, SourceDrag)> = None;
     let mut group_action: Option<(u64, GroupAction)> = None;
     let mut comp_action: Option<(u64, super::stack::CompBandAct)> = None;
     let mut comp_stop: Vec<u64> = Vec::new();
     let list = crate::ui::column_scroll(ui).auto_shrink(false).show(ui, |ui| {
-        let (pick, dropped) = master_card(ui, output_tex, aspect, *selected == Some(MASTER_ID), &comp.master_effects, &mut comp.master_fx_bypass, &mut comp.master_fade, &mut comp.master_fade_mod);
+        let pick = master_card(ui, output_tex, aspect, *selected == Some(MASTER_ID), &comp.master_effects, &mut comp.master_fx_bypass, &mut comp.master_fade, &mut comp.master_fade_mod);
         if pick {
             *selected = Some(MASTER_ID);
-        }
-        if let Some(d) = dropped {
-            palette_drop = Some((MASTER_ID, d));
         }
         ui.add_space(4.0);
         // Comps: a band each, the later (on top in the master) first. No comps, or one plain one: just the layers.
@@ -108,8 +103,9 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
             if let Some(a) = act {
                 comp_action = Some((id, a));
             }
-            ui.add_space(4.0);
             if comp.comp(id).is_some_and(|c| c.collapsed) {
+                let above = comp.comp_layers(cid).last().map(|layer| layer.id);
+                insertion.marker(ui, LayerInsertion { comp: cid, above, parent: None });
                 continue;
             }
         }
@@ -119,10 +115,12 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
             }
             // A group's card goes above its top member; folded groups hide their members.
             let parent = comp.layers[idx].parent;
+            let above = Some(comp.layers[idx].id);
             if let Some(gid) = parent {
                 let top = comp.layers.get(idx + 1).is_none_or(|l| l.parent != Some(gid));
                 let members = comp.layers.iter().filter(|l| l.parent == Some(gid)).count();
                 if top && let Some(g) = comp.groups.iter_mut().find(|g| g.id == gid) {
+                    insertion.marker(ui, LayerInsertion { comp: cid, above, parent: None });
                     let thumb = layer_textures.get(&gid).map(|(t, _)| *t);
                     let out = group_card(ui, g, thumb, aspect, *selected == Some(gid), members);
                     if out.select {
@@ -136,12 +134,12 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
                     {
                         drop = Some((from, top_member.id));
                     }
-                    ui.add_space(4.0);
                 }
                 if comp.group(gid).is_some_and(|g| g.collapsed) {
                     continue;
                 }
             }
+            insertion.marker(ui, LayerInsertion { comp: cid, above, parent });
             let layer = &mut comp.layers[idx];
             let thumb = layer_textures.get(&layer.id).map(|(t, _)| *t);
             let err = media_errors.get(&layer.id).cloned();
@@ -156,6 +154,7 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
             } else {
                 layer_card(ui, layer, thumb, aspect, is_selected, muted, err.as_deref(), &feeds, &others)
             };
+            insertion.layer(out.rect, layer.id);
             if out.select {
                 if adding && sel_is_layer && *selected != Some(layer.id) {
                     if let Some(k) = also_selected.iter().position(|id| *id == layer.id) {
@@ -174,21 +173,12 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
             if let Some(from) = out.dropped {
                 drop = Some((from, layer.id));
             }
-            if let Some(m) = out.dropped_media {
-                media_drop = Some((idx, m));
-            }
-            if let Some(d) = out.dropped_palette {
-                palette_drop = Some((layer.id, d));
-            }
-            if let Some(d) = out.dropped_source {
-                source_drop = Some((layer.id, d));
-            }
-            ui.add_space(4.0);
         }
+        insertion.marker(ui, LayerInsertion { comp: cid, above: None, parent: None });
         }
     });
+    let source_drop = insertion.finish(ui, list.inner_rect, locked);
     let keys = layer_list_keys(ui, list.inner_rect, *selected);
-    let media_launch = media_drop.and_then(|(idx, m)| Some((comp.layers.get(idx)?.id, comp.media_bin.get(m)?.clone())));
     if let Some((from, onto)) = drop {
         comp.drop_layer(from, onto);
     }
@@ -209,17 +199,231 @@ pub(crate) fn layers(ui: &mut egui::Ui, st: &mut State) {
         let now = ui.ctx().input(|i| i.time);
         super::stack::stop_layers(st, &comp_stop, now);
     }
-    if let Some((target, d)) = palette_drop {
-        crate::explorer::apply_palette(st, d, Some(target));
-    }
-    if let Some((layer, item)) = media_launch {
+    if let Some((at, source)) = source_drop {
         let now = ui.ctx().input(|i| i.time);
-        st.launch_source(layer, crate::media::spec_for_path(&item.path), Vec::new(), item.name, now);
+        apply_layer_drop(st, at, source, now);
     }
-    if let Some((layer, d)) = source_drop {
-        let now = ui.ctx().input(|i| i.time);
-        st.launch_source(layer, d.source, Vec::new(), d.name, now);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LayerInsertion {
+    pub(super) comp: Option<u64>,
+    pub(super) above: Option<u64>,
+    pub(super) parent: Option<u64>,
+}
+
+impl LayerInsertion {
+    fn insert_staged(self, comp: &mut phosphor_engine::Composition) -> Option<u64> {
+        let layer = comp.insert_layer(self.comp, self.above, self.parent)?;
+        layer.enabled = false;
+        layer.opacity = 0.2;
+        Some(layer.id)
     }
+
+    pub(crate) fn add_staged(self, st: &mut State) -> Option<u64> {
+        let id = self.insert_staged(&mut st.comp)?;
+        st.selected = Some(id);
+        st.also_selected.clear();
+        st.selected_clip = None;
+        st.also_clips.clear();
+        Some(id)
+    }
+}
+
+pub(super) enum InsertSource {
+    Shader(crate::explorer::PaletteDrag),
+    Media(usize),
+    Ready(SourceDrag),
+}
+
+impl InsertSource {
+    fn carried(ctx: &egui::Context) -> Option<Self> {
+        use egui::DragAndDrop as Dnd;
+        if let Some(drag) = Dnd::payload::<MediaDrag>(ctx) {
+            Some(Self::Media(drag.0))
+        } else if let Some(drag) = Dnd::payload::<SourceDrag>(ctx) {
+            Some(Self::Ready((*drag).clone()))
+        } else {
+            Dnd::payload::<crate::explorer::PaletteDrag>(ctx).map(|drag| Self::Shader(*drag))
+        }
+    }
+}
+
+/// Where a carried source lands: on a layer (it replaces what that layer plays), or at a line between layers (a new,
+/// staged layer there).
+#[derive(Clone, Copy)]
+pub(super) enum LayerDrop {
+    Onto(u64),
+    Insert(LayerInsertion),
+}
+
+pub(super) fn apply_layer_drop(st: &mut State, at: LayerDrop, dropped: InsertSource, now: f64) {
+    match at {
+        LayerDrop::Onto(layer) => replace_layer_source(st, layer, dropped, now),
+        LayerDrop::Insert(at) => insert_staged_layer(st, at, dropped, now),
+    }
+}
+
+/// A source dropped on a layer replaces what it plays (through the launch settings, as a clip would); an effect joins
+/// the layer's effects.
+fn replace_layer_source(st: &mut State, layer: u64, dropped: InsertSource, now: f64) {
+    st.selected = Some(layer);
+    st.also_selected.clear();
+    match dropped {
+        InsertSource::Shader(drag) => crate::explorer::apply_palette(st, drag, Some(layer)),
+        InsertSource::Media(index) => {
+            let Some(item) = st.comp.media_bin.get(index) else { return };
+            let (source, name) = (crate::media::spec_for_path(&item.path), item.name.clone());
+            st.launch_source(layer, source, Vec::new(), name, now);
+        }
+        InsertSource::Ready(drag) => st.launch_source(layer, drag.source, Vec::new(), drag.name, now),
+    }
+}
+
+fn insert_staged_layer(st: &mut State, at: LayerInsertion, dropped: InsertSource, now: f64) {
+    let (source, values, name) = match dropped {
+        InsertSource::Shader(drag) => {
+            if let Some(generator) = drag.generator.and_then(shaders::generator) {
+                let values = st.explorer.setup_for(generator.id).map_or_else(|| generator.defaults(), |(values, _, _)| values);
+                (SourceSpec::Generator(generator.id.into()), values, generator.name.to_string())
+            } else {
+                if let Some(effect) = drag.effect.and_then(shaders::effect)
+                    && let Some(id) = at.add_staged(st)
+                {
+                    if let Some(layer) = st.comp.layer_mut(id) {
+                        layer.rename(effect.name.into());
+                    }
+                    super::add_effect_to(st, id, effect.id);
+                    st.notice = Some("Effect staged on a new layer. Choose a source for it when ready.".into());
+                }
+                return;
+            }
+        }
+        InsertSource::Media(index) => {
+            let Some(item) = st.comp.media_bin.get(index) else { return };
+            (crate::media::spec_for_path(&item.path), Vec::new(), item.name.clone())
+        }
+        InsertSource::Ready(drag) => (drag.source, Vec::new(), drag.name),
+    };
+    if let Some(id) = at.add_staged(st) {
+        // Loading a source into an off layer is an edit, so it can be ready without waiting for a beat.
+        st.comp.set_layer_source(id, source, values, name, now as f32);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash)]
+pub(super) enum LayerDropView {
+    Layers,
+    Stack,
+}
+
+/// Insertion lines stay in place during a drag. A drop on a layer replaces its source; anywhere else in the list
+/// (between layers, or close to a line) it stages a new layer at the nearest line.
+#[derive(Clone)]
+pub(super) struct LayerDropZones {
+    view: LayerDropView,
+    pass: u64,
+    area: egui::Rect,
+    markers: Vec<(f32, LayerInsertion)>,
+    /// Each layer's card or strip.
+    layers: Vec<(egui::Rect, u64)>,
+}
+
+/// Within this many points of an insertion line, a drop inserts even over a layer's edge.
+const LINE_REACH: f32 = 7.0;
+
+impl LayerDropZones {
+    pub(super) fn new(ui: &egui::Ui, view: LayerDropView) -> Self {
+        Self { view, pass: ui.ctx().cumulative_pass_nr(), area: egui::Rect::NOTHING, markers: Vec::new(), layers: Vec::new() }
+    }
+
+    /// A layer's card (or strip): a source dropped on it replaces the layer's.
+    pub(super) fn layer(&mut self, rect: egui::Rect, id: u64) {
+        self.layers.push((rect, id));
+    }
+
+    /// The layer under `pos`, unless `pos` is right at an insertion line.
+    fn onto(&self, pos: egui::Pos2) -> Option<u64> {
+        if !self.area.contains(pos) || self.nearest(pos).is_some_and(|(y, _)| (y - pos.y).abs() <= LINE_REACH) {
+            return None;
+        }
+        self.layers.iter().find(|(r, _)| r.contains(pos)).map(|(_, id)| *id)
+    }
+
+    pub(super) fn marker(&mut self, ui: &mut egui::Ui, at: LayerInsertion) {
+        let y = match self.view {
+            LayerDropView::Layers => ui.allocate_space(egui::vec2(0.0, 4.0)).1.center().y,
+            LayerDropView::Stack => ui.next_widget_position().y,
+        };
+        self.markers.push((y, at));
+    }
+
+    fn nearest(&self, pos: egui::Pos2) -> Option<(f32, LayerInsertion)> {
+        if !self.area.contains(pos) {
+            return None;
+        }
+        self.markers.iter().copied().min_by(|(a, _), (b, _)| (a - pos.y).abs().total_cmp(&(b - pos.y).abs()))
+    }
+
+    pub(super) fn finish(mut self, ui: &egui::Ui, area: egui::Rect, locked: bool) -> Option<(LayerDrop, InsertSource)> {
+        let ctx = ui.ctx();
+        // Looking up the viewport takes the Context lock, so resolve the key before accessing its data.
+        let key = layer_drop_id(ctx, self.view);
+        if locked {
+            ctx.data_mut(|d| d.remove::<Self>(key));
+            return None;
+        }
+        self.area = area.intersect(ui.clip_rect());
+        let drop = self.source_drop(ui);
+        ctx.data_mut(|d| d.insert_temp(key, self));
+        drop
+    }
+
+    fn source_drop(&self, ui: &egui::Ui) -> Option<(LayerDrop, InsertSource)> {
+        let ctx = ui.ctx();
+        let source = if ui.rect_contains_pointer(self.area) { InsertSource::carried(ctx) } else { None };
+        let pos = source.as_ref().and_then(|_| ctx.pointer_interact_pos()).or_else(|| crate::app::file_drag_point(ctx))?;
+        // Panel items over a layer replace its source (files from the Finder always stage new layers).
+        let onto = source.as_ref().and_then(|_| self.onto(pos));
+        let painter = ui.painter().with_clip_rect(self.area);
+        let at = if let Some(id) = onto {
+            if let Some((rect, _)) = self.layers.iter().find(|(_, l)| *l == id) {
+                painter.rect_stroke(*rect, 6.0, Stroke::new(2.0, accent()), StrokeKind::Inside);
+                let text = if matches!(source, Some(InsertSource::Shader(crate::explorer::PaletteDrag { effect: Some(_), .. }))) { "Add effect" } else { "Replace" };
+                let font = egui::FontId::proportional(12.0);
+                let galley = painter.layout_no_wrap(text.into(), font, Color32::BLACK);
+                let tag = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-galley.size().x - 14.0, 4.0), galley.size() + egui::vec2(8.0, 2.0));
+                painter.rect_filled(tag, 3.0, accent());
+                painter.galley(tag.min + egui::vec2(4.0, 1.0), galley, Color32::BLACK);
+            }
+            LayerDrop::Onto(id)
+        } else {
+            let (y, at) = self.nearest(pos)?;
+            let y = y.clamp(self.area.top(), self.area.bottom());
+            let inset = if at.parent.is_some() { 18.0 } else { 4.0 };
+            painter.hline((self.area.left() + inset)..=(self.area.right() - 4.0), y, Stroke::new(2.0, accent()));
+            LayerDrop::Insert(at)
+        };
+        let source = source?;
+        if !ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+            return None;
+        }
+        egui::DragAndDrop::clear_payload(ctx);
+        Some((at, source))
+    }
+}
+
+fn layer_drop_id(ctx: &egui::Context, view: LayerDropView) -> egui::Id {
+    egui::Id::new(("layer_file_drop", ctx.viewport_id(), view))
+}
+
+pub(crate) fn layer_file_drop(ctx: &egui::Context, pos: egui::Pos2) -> Option<LayerInsertion> {
+    [LayerDropView::Layers, LayerDropView::Stack].into_iter().find_map(|view| {
+        let key = layer_drop_id(ctx, view);
+        let regions: LayerDropZones = ctx.data(|d| d.get_temp(key))?;
+        (ctx.cumulative_pass_nr() <= regions.pass + 2).then_some(())?;
+        regions.nearest(pos).map(|(_, at)| at)
+    })
 }
 
 /// A key typed over a list of layers, for the selected layer.
@@ -268,6 +472,7 @@ pub fn duplicate_layer(st: &mut State, id: u64) {
     let Some(i) = st.comp.layers.iter().position(|l| l.id == id) else { return };
     log::info!(target: "phosphor::action", "layer duplicated: {}", st.comp.layers[i].name);
     let mut copy = st.comp.adopt_layer(st.comp.layers[i].clone());
+    copy.name_follows_source = Some(copy.follows_source_name());
     copy.name = format!("{} copy", copy.name);
     st.selected = Some(copy.id);
     st.comp.layers.insert(i + 1, copy);
@@ -288,12 +493,7 @@ pub(crate) struct CardOut {
     action: Option<LayerAction>,
     /// Id of a layer that was dropped onto this card.
     dropped: Option<u64>,
-    /// Media bin index dropped onto this card.
-    dropped_media: Option<usize>,
-    /// Effect or generator dragged from the Effects explorer.
-    dropped_palette: Option<crate::explorer::PaletteDrag>,
-    /// A live input (or any ready-made source) dropped onto this card.
-    dropped_source: Option<SourceDrag>,
+    rect: egui::Rect,
 }
 
 /// What's changed on a layer as (badge, what it means): the clip's effects, speed / direction, trim, moved,
@@ -359,7 +559,7 @@ pub(crate) fn master_card(
     bypass: &mut bool,
     fade: &mut f32,
     fade_mod: &mut Option<phosphor_engine::Modulation>,
-) -> (bool, Option<crate::explorer::PaletteDrag>) {
+) -> bool {
     let mut select = false;
     let card_id = egui::Id::new("master_card");
     let bg = card_background(ui, card_id);
@@ -387,12 +587,7 @@ pub(crate) fn master_card(
     if bg.is_some_and(|b| b.clicked()) {
         select = true;
     }
-    // Only effects make sense on MASTER.
-    let dropped = crate::ui::drop_payload::<crate::explorer::PaletteDrag>(&frame.response).map(|p| *p).filter(|d| d.effect.is_some());
-    if frame.response.dnd_hover_payload::<crate::explorer::PaletteDrag>().is_some_and(|d| d.effect.is_some()) {
-        ui.painter().rect_stroke(frame.response.rect, 6.0, Stroke::new(2.0, accent()), StrokeKind::Outside);
-    }
-    (select, dropped)
+    select
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,9 +635,13 @@ pub(crate) fn layer_card(
                     let r = ui.scope(|ui| {
                         ui.set_max_width(width);
                         ui.add(egui::Button::selectable(is_selected, name).truncate())
+                            .on_hover_text(format!("{} · Double-click to rename", layer.name))
                     });
                     if r.inner.clicked() {
                         select = true;
+                    }
+                    if r.inner.double_clicked() {
+                        crate::ui::ask_rename(ui.ctx(), ("layers_rename", layer.id), &layer.name);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::ui::small_danger(ui, icon::TRASH).on_hover_text("Delete layer").clicked() {
@@ -521,6 +720,7 @@ pub(crate) fn layer_card(
         select = true;
     }
     resp.right_menu(|ui| {
+        crate::ui::rename_item(ui, ("layers_rename", layer.id), &layer.name);
         // A button on a phone / TouchOSC / MIDI that makes this the selected layer (where clips and files go).
         ui.menu_button(label(icon::CURSOR_CLICK, "Map \"select this layer\"…"), |ui| {
             learn_items(ui, &ControlTarget::SelectLayer(layer.id));
@@ -586,15 +786,12 @@ pub(crate) fn layer_card(
             action = Some(a);
         }
     });
-    // Drop target for a dragged layer or a media bin item.
+    if let Some(name) = crate::ui::renamed(ui.ctx(), ("layers_rename", layer.id)) {
+        layer.rename(name);
+    }
+    // Layer thumbnails drop onto the card to reorder. Sources and shaders use the list's insertion lines.
     let dropped = crate::ui::drop_payload::<u64>(&frame.response).map(|p| *p);
-    let dropped_media = crate::ui::drop_payload::<MediaDrag>(&frame.response).map(|p| p.0);
-    let dropped_palette = crate::ui::drop_payload::<crate::explorer::PaletteDrag>(&frame.response).map(|p| *p);
-    let dropped_source = crate::ui::drop_payload::<SourceDrag>(&frame.response).map(|p| (*p).clone());
-    let hovering = frame.response.dnd_hover_payload::<u64>().is_some_and(|p| *p != layer.id)
-        || frame.response.dnd_hover_payload::<SourceDrag>().is_some()
-        || frame.response.dnd_hover_payload::<MediaDrag>().is_some()
-        || frame.response.dnd_hover_payload::<crate::explorer::PaletteDrag>().is_some();
+    let hovering = frame.response.dnd_hover_payload::<u64>().is_some_and(|p| *p != layer.id);
     if hovering {
         ui.painter().rect_stroke(frame.response.rect, 6.0, Stroke::new(2.0, accent()), StrokeKind::Outside);
     }
@@ -604,7 +801,7 @@ pub(crate) fn layer_card(
         let stripe = egui::Rect::from_min_max(r.left_top() + egui::vec2(1.0, 8.0), egui::pos2(r.left() + 4.0, r.bottom() - 8.0));
         ui.painter().rect_filled(stripe, 1.5, h.color());
     }
-    CardOut { select, action, dropped, dropped_media, dropped_palette, dropped_source }
+    CardOut { select, action, dropped, rect: frame.response.rect }
 }
 
 /// Source menu for a layer card; returns a request for the browser or the Open dialog.
@@ -661,30 +858,31 @@ pub(crate) fn source_picker(ui: &mut egui::Ui, layer: &mut LayerState, feeds: &[
                 return;
             }
             if crate::ui::pick_item(ui, layer.source == SourceSpec::None, "No source").clicked() {
-                layer.source = SourceSpec::None;
+                layer.replace_source(SourceSpec::None);
             }
             if crate::ui::pick_item(ui, matches!(layer.source, SourceSpec::Text(_)), label(icon::TEXT_T, "Text")).on_hover_text("Words on the layer: type them in the Inspector").clicked() && !matches!(layer.source, SourceSpec::Text(_)) {
-                layer.source = SourceSpec::Text(crate::text::default_style());
+                layer.replace_source(SourceSpec::Text(crate::text::default_style()));
             }
             ui.menu_button(label(icon::ARROW_BEND_DOWN_RIGHT, "From another layer"), |ui| {
                 help(ui, "Use another layer's finished picture (with its effects), or the program for video feedback.");
+                let (layer_id, layer_comp) = (layer.id, layer.comp);
                 // (Not itself, nor its own comp: with two or more comps every layer names its comp, `normalize_comps`.)
-                for (id, name, _) in feeds.iter().filter(|(id, ..)| *id != layer.id && Some(*id) != layer.comp) {
+                for (id, name, _) in feeds.iter().filter(|(id, ..)| *id != layer_id && Some(*id) != layer_comp) {
                     let active = matches!(&layer.source, SourceSpec::Feed { id: cur, before_fx: false, .. } if cur == id);
                     if crate::ui::pick_item(ui, active, name).clicked() {
-                        layer.source = SourceSpec::Feed { id: *id, name: name.clone(), before_fx: false };
+                        layer.replace_source(SourceSpec::Feed { id: *id, name: name.clone(), before_fx: false });
                         ui.close();
                     }
                 }
                 // Layers only (groups and the program have no "before"): the picture before its effects.
-                let plain: Vec<&(u64, String, bool)> = feeds.iter().filter(|(id, _, is_layer)| *id != layer.id && *is_layer).collect();
+                let plain: Vec<&(u64, String, bool)> = feeds.iter().filter(|(id, _, is_layer)| *id != layer_id && *is_layer).collect();
                 if !plain.is_empty() {
                     ui.separator();
                     hint(ui, "Before its effects:");
                     for (id, name, _) in plain {
                         let active = matches!(&layer.source, SourceSpec::Feed { id: cur, before_fx: true, .. } if cur == id);
                         if crate::ui::pick_item(ui, active, format!("{name} (before effects)")).clicked() {
-                            layer.source = SourceSpec::Feed { id: *id, name: format!("{name} (before effects)"), before_fx: true };
+                            layer.replace_source(SourceSpec::Feed { id: *id, name: format!("{name} (before effects)"), before_fx: true });
                             ui.close();
                         }
                     }
@@ -692,7 +890,7 @@ pub(crate) fn source_picker(ui: &mut egui::Ui, layer: &mut LayerState, feeds: &[
                 // A layer feeding on itself = trails / feedback of its own previous frame.
                 let me = matches!(&layer.source, SourceSpec::Feed { id, .. } if *id == layer.id);
                 if crate::ui::pick_item(ui, me, "Itself (previous frame)").clicked() {
-                    layer.source = SourceSpec::Feed { id: layer.id, name: "itself".into(), before_fx: false };
+                    layer.replace_source(SourceSpec::Feed { id: layer.id, name: "itself".into(), before_fx: false });
                     ui.close();
                 }
             });
@@ -712,12 +910,12 @@ pub(crate) fn source_picker(ui: &mut egui::Ui, layer: &mut LayerState, feeds: &[
                     _ => None,
                 };
                 if crate::ui::pick_item(ui, now.as_deref() == Some(""), "Changing (a new one every 20-40 s)").clicked() {
-                    layer.source = crate::gdrop::source(None);
+                    layer.replace_source(crate::gdrop::source(None));
                     ui.close();
                 }
                 for p in crate::gdrop::presets() {
                     if crate::ui::pick_item(ui, now.as_deref() == Some(p), p).clicked() {
-                        layer.source = crate::gdrop::source(Some(p));
+                        layer.replace_source(crate::gdrop::source(Some(p)));
                         ui.close();
                     }
                 }
@@ -933,7 +1131,7 @@ pub(crate) fn apply_layer_action(st: &mut State, id: u64, action: LayerAction, n
         LayerAction::Monitor => st.new_monitor = Some(MonitorSource::Layer(id)),
         LayerAction::ClearSource => {
             if let Some(l) = st.comp.layer_mut(id) {
-                l.source = SourceSpec::None;
+                l.replace_source(SourceSpec::None);
             }
         }
         LayerAction::Launch(source) => {
@@ -991,5 +1189,99 @@ mod key_tests {
         assert_eq!(press(elsewhere, egui::Key::Space, Some(7)), None);
         assert_eq!(press(over, egui::Key::Delete, Some(MASTER_ID)), None);
         assert_eq!(press(over, egui::Key::Delete, None), None);
+    }
+}
+
+#[cfg(test)]
+mod source_drop_tests {
+    use super::*;
+
+    #[test]
+    fn layers_panel_records_and_reads_file_drop_zones_in_a_frame() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut zones = LayerDropZones::new(ui, LayerDropView::Layers);
+            zones.marker(ui, LayerInsertion { comp: Some(12), above: Some(24), parent: None });
+            zones.finish(ui, screen, false);
+            assert!(matches!(layer_file_drop(ui.ctx(), screen.center()), Some(LayerInsertion { comp: Some(12), above: Some(24), parent: None })));
+            assert!(layer_file_drop(ui.ctx(), screen.max + egui::vec2(1.0, 1.0)).is_none());
+        }).textures_delta.clear();
+    }
+
+    /// Media released at `point` over a list of: line, a 120 pt layer card (registered as layer 23 when `card_is_layer`), line.
+    fn release_media(point: impl Fn(egui::Rect) -> egui::Pos2, card_is_layer: bool) -> Option<(LayerDrop, InsertSource)> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 180.0));
+        let mut card = egui::Rect::NOTHING;
+        let mut dropped = None;
+        let draw = |ui: &mut egui::Ui| {
+            let mut zones = LayerDropZones::new(ui, LayerDropView::Layers);
+            zones.marker(ui, LayerInsertion { comp: Some(12), above: Some(24), parent: Some(7) });
+            let (_, rect) = ui.allocate_space(egui::vec2(160.0, 120.0));
+            if card_is_layer {
+                zones.layer(rect, 23);
+            }
+            zones.marker(ui, LayerInsertion { comp: Some(12), above: Some(23), parent: Some(7) });
+            (rect, zones.finish(ui, screen, false))
+        };
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| card = draw(ui).0).textures_delta.clear();
+        let drop_point = point(card);
+        egui::DragAndDrop::set_payload(&ctx, MediaDrag(7));
+        for pressed in [true, false] {
+            let events = vec![
+                egui::Event::PointerMoved(drop_point),
+                egui::Event::PointerButton { pos: drop_point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ];
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| dropped = draw(ui).1).textures_delta.clear();
+        }
+        dropped
+    }
+
+    #[test]
+    fn releasing_media_on_a_layer_replaces_its_source() {
+        let dropped = release_media(|card| egui::pos2(card.center().x, card.bottom() - 24.0), true);
+        assert!(matches!(dropped, Some((LayerDrop::Onto(23), InsertSource::Media(7)))));
+    }
+
+    #[test]
+    fn releasing_media_at_a_line_or_off_the_layers_stages_a_new_layer() {
+        let at_line = release_media(|card| egui::pos2(card.center().x, card.bottom() + 2.0), true);
+        assert!(matches!(at_line, Some((LayerDrop::Insert(LayerInsertion { comp: Some(12), above: Some(23), parent: Some(7) }), InsertSource::Media(7)))));
+        let no_layer = release_media(|card| egui::pos2(card.center().x, card.bottom() - 24.0), false);
+        assert!(matches!(no_layer, Some((LayerDrop::Insert(LayerInsertion { comp: Some(12), above: Some(23), parent: Some(7) }), InsertSource::Media(7)))));
+    }
+
+    #[test]
+    fn a_new_source_layer_is_ready_at_twenty_percent_and_off() {
+        use phosphor_engine::{Composition, Engine, LaunchTiming, ModInputs, wgpu};
+
+        let mut comp = Composition { width: 32, height: 18, ..Default::default() };
+        comp.launch.timing = LaunchTiming::Bar;
+        let live = comp.add_layer();
+        live.set_generator("solid");
+        live.generator_values = vec![0.0, 0.0, 0.7];
+        let live = live.id;
+        let at = LayerInsertion { comp: None, above: Some(live), parent: None };
+        let id = at.insert_staged(&mut comp).unwrap();
+        comp.set_layer_source(id, SourceSpec::Generator("solid".into()), vec![1.0, 0.0, 0.0], "Red".into(), 0.0);
+        let staged = comp.layer(id).unwrap();
+        assert_eq!(staged.source, SourceSpec::Generator("solid".into()));
+        assert!(!staged.enabled);
+        assert_eq!(staged.opacity, 0.2);
+        assert_eq!(comp.sound_gain(staged), 0.0);
+        assert!(comp.layer(live).unwrap().enabled);
+
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut engine = Engine::new(device, queue);
+        engine.render(&comp, 0.0, &ModInputs::default());
+        let (_, _, off) = engine.read_output().unwrap();
+        assert!(off[0] < 5 && off[2] > 100, "show should still be blue: {:?}", &off[..4]);
+        comp.layer_mut(id).unwrap().enabled = true;
+        engine.render(&comp, 0.1, &ModInputs::default());
+        let (_, _, on) = engine.read_output().unwrap();
+        assert!(on[0] > 10 && on[0] < 175 && on[2] == off[2], "staged color blends in at 20%: {:?}", &on[..4]);
     }
 }

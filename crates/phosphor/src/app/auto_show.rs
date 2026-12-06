@@ -43,7 +43,7 @@ impl State {
                 if !first && bar.rem_euclid(a.bars.max(1) as i64) == 0
                     && let Some(col) = self.next_column_with_clips()
                 {
-                    self.trigger(Trigger::Column(col), now);
+                    self.trigger(Trigger::AdvanceColumn(col), now);
                     self.auto_run.fired += 1;
                 }
             }

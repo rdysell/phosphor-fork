@@ -4,7 +4,7 @@ use super::*;
 
 /// A layer's live picture; dimmed when the layer is off, a placeholder when it has no source.
 pub(crate) fn thumbnail(ui: &mut egui::Ui, tex: Option<egui::TextureId>, size: egui::Vec2, enabled: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let p = ui.painter();
     p.rect_filled(rect, 4.0, crate::theme::PICTURE_BG);
     match tex {

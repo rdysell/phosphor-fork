@@ -1,5 +1,7 @@
 //! The whole project (`Composition`) and the media bin.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -98,6 +100,9 @@ pub struct Composition {
     pub blackout_secs: f32,
     /// Index 0 is the bottom of the stack.
     pub layers: Vec<LayerState>,
+    /// Extra playback instances when several launched columns share a row.
+    #[serde(skip)]
+    pub column_voices: Vec<super::ColumnVoice>,
     /// Layer groups (members point at them with `LayerState::parent`).
     pub groups: Vec<LayerGroup>,
     /// Comps: canvases of their own, mixed into the master in order. Empty = one ("Main") holding every layer.
@@ -134,6 +139,9 @@ pub struct Composition {
     pub media_bin: Vec<MediaItem>,
     /// Columns shown in the Clips grid.
     pub clip_columns: usize,
+    /// Assigned columns override the crossfader side of the layer their clips play on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_cross_groups: BTreeMap<usize, CrossGroup>,
     pub master_fade_mod: Option<Modulation>,
     pub launch: LaunchSettings,
     /// Publish the composition as a Syphon source named "Phosphor" (macOS; costs nothing while nobody receives).
@@ -208,7 +216,7 @@ pub const FORMAT: u32 = 1;
 
 impl Default for Composition {
     fn default() -> Self {
-        Self { version: 1, width: 1920, height: 1080, master_fade: 1.0, blackout_on: false, blackout: 0.0, blackout_clock: 0.0, blackout_secs: 1.0, layers: Vec::new(), groups: Vec::new(), comps: Vec::new(), open_comp: None, next_id: 1, mapping: Mapping::default(), outputs: Vec::new(), master_effects: Vec::new(), master_dials: Vec::new(), control_maps: Vec::new(), control_sends: Vec::new(), follows: Vec::new(), control_prefs: ControlPrefs::default(), tracking: Tracking::default(), live_data: LiveData::default(), master_fx_bypass: false, media_bin: Vec::new(), clip_columns: 8, bpm: 120.0, master_fade_mod: None, launch: LaunchSettings::default(), syphon: true, spout: false, ndi: NdiSettings::default(), surface: ControlSurface::default(), play: AudiencePlay::default(), auto_show: AutoShow::default(), modulators: Vec::new(), media_collections: Vec::new(), collection_folders: Vec::new(), deep_color: false, crossfader: 0.5, fader_curve: FaderCurve::default(), master_speed: 1.0, notes: String::new(), auto_fade_secs: 2.0, fade_ease: FadeEase::default(), outputs_on_open: false, volume: 1.0, sound_muted: false, sound_auto_level: false, sound_eq: [0.0; 3], timeline: Timeline::default(), seen_code: String::new(), seen_text: String::new(), web_control_off: false, dmx: DmxSettings::default(), cues: CueList::default(), lasers: Lasers::default(), stage: crate::StageLayout::default() }
+        Self { version: 1, width: 1920, height: 1080, master_fade: 1.0, blackout_on: false, blackout: 0.0, blackout_clock: 0.0, blackout_secs: 1.0, layers: Vec::new(), column_voices: Vec::new(), groups: Vec::new(), comps: Vec::new(), open_comp: None, next_id: 1, mapping: Mapping::default(), outputs: Vec::new(), master_effects: Vec::new(), master_dials: Vec::new(), control_maps: Vec::new(), control_sends: Vec::new(), follows: Vec::new(), control_prefs: ControlPrefs::default(), tracking: Tracking::default(), live_data: LiveData::default(), master_fx_bypass: false, media_bin: Vec::new(), clip_columns: 8, column_cross_groups: BTreeMap::new(), bpm: 120.0, master_fade_mod: None, launch: LaunchSettings::default(), syphon: true, spout: false, ndi: NdiSettings::default(), surface: ControlSurface::default(), play: AudiencePlay::default(), auto_show: AutoShow::default(), modulators: Vec::new(), media_collections: Vec::new(), collection_folders: Vec::new(), deep_color: false, crossfader: 0.5, fader_curve: FaderCurve::default(), master_speed: 1.0, notes: String::new(), auto_fade_secs: 2.0, fade_ease: FadeEase::default(), outputs_on_open: false, volume: 1.0, sound_muted: false, sound_auto_level: false, sound_eq: [0.0; 3], timeline: Timeline::default(), seen_code: String::new(), seen_text: String::new(), web_control_off: false, dmx: DmxSettings::default(), cues: CueList::default(), lasers: Lasers::default(), stage: crate::StageLayout::default() }
     }
 }
 
@@ -230,7 +238,7 @@ impl Composition {
         let mut comp = Self::default();
         let base = comp.add_layer();
         base.set_generator("plasma");
-        base.name = "Rainbow".into();
+        base.rename("Rainbow".into());
         let top = comp.add_layer();
         top.name = "PHOSPHOR".into();
         // Black letters on the moving colors (the owner's choice), no outline.
@@ -304,7 +312,9 @@ impl Composition {
         let generators = self.sources().filter_map(|s| if let SourceSpec::Generator(g) = s { Some(g.clone()) } else { None });
         // Blend shaders and mixer plugins too.
         let mixers = self.layers.iter().filter_map(|l| l.mixer.clone());
-        let mut ids: Vec<String> = effects.chain(generators).chain(mixers).collect();
+        let transitions = self.layers.iter().map(|l| &l.transition_effect).chain([&self.launch.transition_effect])
+            .filter(|id| !id.is_empty()).cloned();
+        let mut ids: Vec<String> = effects.chain(generators).chain(mixers).chain(transitions).collect();
         ids.sort();
         ids.dedup();
         ids
@@ -313,14 +323,40 @@ impl Composition {
     /// Adds a layer on top of the open comp's stack, blended Add (so a new layer visibly mixes with what's under it;
     /// the owner, 2026-11-14). Saved projects keep the blend each layer has.
     pub fn add_layer(&mut self) -> &mut LayerState {
-        let id = self.new_id();
         let comp = self.open_comp();
-        let name = format!("Layer {}", self.layers.iter().filter(|l| self.comp_of(l) == comp).count() + 1);
+        let above = self.comp_layers(comp).last().map(|layer| layer.id);
+        self.insert_layer(comp, above, None).expect("the open comp exists")
+    }
+
+    /// Inserts just above an existing layer, or at the bottom of the given comp when there is no anchor.
+    pub fn insert_layer(&mut self, comp: Option<u64>, above: Option<u64>, parent: Option<u64>) -> Option<&mut LayerState> {
+        let rank = match comp {
+            Some(id) => self.comps.iter().position(|c| c.id == id)?,
+            None if self.comps.is_empty() => 0,
+            None => return None,
+        };
+        let at = if let Some(id) = above {
+            let at = self.layers.iter().position(|l| l.id == id && self.comp_of(l) == comp)?;
+            let group = self.layers[at].parent;
+            let splits_group = group.is_some() && self.layers.get(at + 1).is_some_and(|l| l.parent == group);
+            if (parent.is_some() && group != parent) || (parent.is_none() && splits_group) {
+                return None;
+            }
+            at + 1
+        } else {
+            if parent.is_some() {
+                return None;
+            }
+            self.layers.iter().position(|l| {
+                let home = self.comp_of(l);
+                self.comps.iter().position(|c| Some(c.id) == home).unwrap_or(0) >= rank
+            }).unwrap_or(self.layers.len())
+        };
+        let id = self.new_id();
+        let name = format!("Layer {}", self.comp_layers(comp).count() + 1);
         let transition_kind = self.launch.style;
-        // On top of its comp: after that comp's last layer (comps keep their layers together).
-        let at = self.layers.iter().rposition(|l| self.comp_of(l) == comp).map_or(self.layers.len(), |i| i + 1);
-        self.layers.insert(at, LayerState { id, name, transition_kind, comp, blend: crate::BlendMode::Add, ..Default::default() });
-        &mut self.layers[at]
+        self.layers.insert(at, LayerState { id, name, transition_kind, comp, parent, blend: crate::BlendMode::Add, ..Default::default() });
+        Some(&mut self.layers[at])
     }
 
     // "And the light shineth in darkness; and the darkness comprehended it not." John 1:5 (KJV)
@@ -349,7 +385,7 @@ impl Composition {
         }
         let mut g = layer.volume * self.volume;
         if layer.volume_follows_opacity {
-            g *= layer.opacity * layer.group.gain(self.crossfader, self.fader_curve) * group.map_or(1.0, |g| g.opacity);
+            g *= layer.opacity * self.crossfader_gain(layer) * group.map_or(1.0, |g| g.opacity);
         }
         g.max(0.0)
     }
@@ -459,6 +495,28 @@ impl Composition {
         layer
     }
 
+    /// A clip from elsewhere (a copy, a paste) with fresh ids for it and its effects; its dials follow, so they drive
+    /// the copy's own effects, not the original's.
+    pub fn adopt_clip(&mut self, mut clip: Clip) -> Clip {
+        let mut ids: Vec<(u64, u64)> = Vec::new();
+        let mut fresh = |comp: &mut Self, old: u64| {
+            let new = comp.new_id();
+            ids.push((old, new));
+            new
+        };
+        clip.id = fresh(self, clip.id);
+        for e in clip.effects.iter_mut().chain(clip.own.iter_mut().flat_map(|o| o.effects.iter_mut())) {
+            e.id = fresh(self, e.id);
+        }
+        let new_id = |old: u64| ids.iter().find(|(o, _)| *o == old).map(|(_, n)| *n);
+        for d in &mut clip.dials {
+            for b in &mut d.targets {
+                b.target.remap_ids(new_id);
+            }
+        }
+        clip
+    }
+
     pub fn new_effect(&mut self, effect_id: &str) -> Option<EffectState> {
         let desc = shaders::effect(effect_id)?;
         Some(EffectState { id: self.new_id(), effect: effect_id.to_string(), enabled: true, values: desc.defaults(), mix: 1.0, mods: Vec::new(), blend: Default::default(), other: 0, light: 0 })
@@ -540,16 +598,16 @@ impl Composition {
         self.outputs.iter_mut().find(|o| o.id == id)
     }
 
-    /// Triggers column `col` on every layer (in every comp) that has a clip there: a mapped column button does the
-    /// same whichever comp is on screen.
-    pub fn trigger_column(&mut self, col: usize, now: f32) {
-        let secs = self.launch_secs();
-        let before = self.before_launch();
-        for l in &mut self.layers {
-            l.trigger_clip(col, now, secs);
-        }
-        self.settle_cuts(&before);
-        self.lasers.trigger_column(col);
+    /// The grid column of a layer's current clip, including clips sent to another layer by voice mode.
+    pub fn playing_column(&self, layer: &LayerState) -> Option<usize> {
+        let id = layer.active_clip.filter(|_| layer.source != SourceSpec::None)?;
+        self.column_of_clip(layer, id)
+    }
+
+    pub(super) fn column_of_clip(&self, layer: &LayerState, id: u64) -> Option<usize> {
+        let slot = |row: &LayerState| row.clips.iter().position(|clip| clip.id == id && !clip.is_empty());
+        slot(layer).or_else(|| self.layers.iter().filter(|row| row.id != layer.id).find_map(slot))
+            .filter(|&col| col < self.clip_columns)
     }
 
     /// Fade time for launches (0 = cut).
@@ -560,8 +618,8 @@ impl Composition {
     pub fn trigger_clip(&mut self, layer: u64, slot: usize, now: f32) {
         let secs = self.launch_secs();
         let before = self.before_launch();
-        if let Some(l) = self.layer_mut(layer) {
-            l.trigger_clip(slot, now, secs);
+        if self.layer_mut(layer).is_some_and(|l| l.trigger_clip(slot, now, secs)) {
+            self.stop_column_voices(layer, now, secs);
         }
         self.settle_cuts(&before);
     }
@@ -579,9 +637,10 @@ impl Composition {
             let to = self.voice_for(layer);
             if let Some(l) = self.layer_mut(to) {
                 l.play_clip(clip, now, secs);
+                self.stop_column_voices(to, now, secs);
             }
-        } else if let Some(l) = self.layer_mut(layer) {
-            l.press_clip(slot, now, secs);
+        } else if self.layer_mut(layer).is_some_and(|l| l.press_clip(slot, now, secs)) {
+            self.stop_column_voices(layer, now, secs);
         }
         self.settle_cuts(&before);
     }
@@ -636,6 +695,32 @@ impl Composition {
         n
     }
 
+    /// Moves the clip in `from` to `to` (both `(layer id, slot)`), swapping with what `to` held (an empty cell
+    /// stays empty), or copies it there with a fresh id when `copy`. False if `from` is empty or the same cell.
+    pub fn move_clip(&mut self, from: (u64, usize), to: (u64, usize), copy: bool) -> bool {
+        let Some(clip) = self.layer(from.0).and_then(|l| l.clips.get(from.1)).filter(|c| !c.is_empty()).cloned() else { return false };
+        if from == to || self.layer(to.0).is_none() {
+            return false;
+        }
+        if copy {
+            let clip = self.adopt_clip(clip);
+            self.put_clip(to, clip);
+        } else {
+            let held = self.layer(to.0).and_then(|l| l.clips.get(to.1)).cloned().unwrap_or_default();
+            self.put_clip(to, clip);
+            self.put_clip(from, held);
+        }
+        true
+    }
+
+    /// Puts `clip` in a cell (the row grows to it, the grid gets the column).
+    pub fn put_clip(&mut self, (layer, slot): (u64, usize), clip: Clip) {
+        if let Some(l) = self.layer_mut(layer) {
+            *l.clip_slot_mut(slot) = clip;
+            self.clip_columns = self.clip_columns.max(slot + 1);
+        }
+    }
+
     /// A layer's clip row as a file (a bank: sources, names and each clip's settings).
     pub fn export_bank(&self, layer: u64) -> Option<String> {
         let clips: Vec<&Clip> = self.layer(layer)?.clips.iter().collect();
@@ -655,8 +740,9 @@ impl Composition {
     }
 
     /// Puts a new source on a layer using the launch fade.
-    pub fn set_layer_source(&mut self, layer: u64, source: SourceSpec, values: Vec<f32>, name: String, now: f32) {
+    pub fn set_layer_source(&mut self, layer: u64, source: SourceSpec, values: Vec<f32>, _name: String, now: f32) {
         let secs = self.launch_secs();
+        self.stop_column_voices(layer, now, secs);
         let before = self.before_launch();
         let memory = self.media_memory(&source);
         if let Some(l) = self.layer_mut(layer) {
@@ -664,13 +750,9 @@ impl Composition {
                 l.apply_clip_settings(settings);
             }
             l.start_transition(now, secs);
-            l.source = source;
+            l.replace_source(source);
             l.generator_values = values;
             l.generator_mods.clear();
-            l.active_clip = None;
-            // A layer keeps its name whatever it plays (it took each file's name, so names kept changing and long file
-            // names widened the panels: owner, 2026-11-14). The file's name is in its source picker.
-            let _ = name;
             l.playing = true;
         }
         self.settle_cuts(&before);
@@ -706,6 +788,7 @@ impl Composition {
             l.expire_transition(now);
             l.keep_clip_settings();
         }
+        self.expire_column_voices(now);
     }
 
     /// Adds a file to the media bin (no duplicates). Returns true if it was new.
@@ -838,6 +921,121 @@ impl Composition {
         if self.version < 1 {
             self.version = 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod layer_insertion_tests {
+    use super::*;
+
+    #[test]
+    fn layers_land_above_the_anchor_or_at_the_bottom_of_their_comp() {
+        let mut c = Composition::default();
+        let bottom = c.add_layer().id;
+        let top = c.add_layer().id;
+        let second = c.add_comp("Second");
+        let other_top = c.add_layer().id;
+        let first = c.layers[0].comp;
+
+        let middle = c.insert_layer(first, Some(bottom), None).unwrap().id;
+        let other_bottom = c.insert_layer(Some(second), None, None).unwrap().id;
+        let ids: Vec<_> = c.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids, [bottom, middle, top, other_bottom, other_top]);
+        assert!(c.insert_layer(first, Some(other_top), None).is_none());
+
+        let group = c.create_group(&[bottom, middle]).unwrap();
+        assert!(c.insert_layer(first, Some(bottom), None).is_none());
+        let inside = c.insert_layer(first, Some(bottom), Some(group)).unwrap().id;
+        let outside = c.insert_layer(first, Some(middle), None).unwrap().id;
+        assert_eq!(c.layers.iter().map(|l| l.id).collect::<Vec<_>>(), [bottom, inside, middle, outside, top, other_bottom, other_top]);
+        assert_eq!(c.layer(inside).unwrap().parent, Some(group));
+        assert_eq!(c.layer(outside).unwrap().parent, None);
+    }
+}
+
+#[cfg(test)]
+mod layer_naming_tests {
+    use super::*;
+
+    #[test]
+    fn source_launches_rename_unnamed_layers_but_keep_saved_manual_names() {
+        let mut comp = Composition::default();
+        let layer = comp.add_layer().id;
+        comp.set_layer_source(layer, SourceSpec::Generator("plasma".into()), Vec::new(), String::new(), 0.0);
+        assert_eq!(comp.layer(layer).unwrap().name, "Plasma");
+        comp.place_clips(layer, 0, vec![("A different clip title".into(), SourceSpec::Generator("northern".into()))]);
+        comp.trigger_clip(layer, 0, 1.0);
+        assert_eq!(comp.layer(layer).unwrap().name, "Northern Lights");
+
+        // Even a manually chosen name that looks like a placeholder survives a save and reload.
+        comp.layer_mut(layer).unwrap().rename("Layer 9".into());
+        let mut comp = Composition::from_json(&comp.to_json()).unwrap();
+        comp.set_layer_source(layer, SourceSpec::Generator("plasma".into()), Vec::new(), String::new(), 2.0);
+        comp.trigger_clip(layer, 0, 3.0);
+        assert_eq!(comp.layer(layer).unwrap().name, "Layer 9");
+
+        let older = comp.add_layer();
+        older.name = "Background".into();
+        older.set_generator("plasma");
+        assert_eq!(older.name, "Background");
+    }
+}
+
+#[cfg(test)]
+mod column_toggle_tests {
+    use super::*;
+
+    #[test]
+    fn columns_keep_other_playing_columns_and_fade_out_standalone_sources() {
+        let mut c = Composition::default();
+        let a = c.add_layer().id;
+        let b = c.add_layer().id;
+        let loose = c.add_layer().id;
+        let routed = c.add_layer();
+        routed.set_generator("plasma");
+        routed.in_mix = false;
+        let routed = routed.id;
+        c.place_clips(a, 0, vec![("a".into(), SourceSpec::Generator("a".into()))]);
+        c.place_clips(b, 2, vec![("b".into(), SourceSpec::Generator("b".into()))]);
+        c.trigger_column(0, 0.0);
+        c.layer_mut(loose).unwrap().set_generator("plasma");
+        // A completely empty column leaves the current picture in place.
+        c.trigger_column(1, 1.0);
+        assert_ne!(c.layer(loose).unwrap().source, SourceSpec::None);
+        c.layer_mut(b).unwrap().collection = Some("A queued collection".into());
+        c.trigger_column(2, 2.0);
+        assert_eq!(c.playing_column(c.layer(a).unwrap()), Some(0));
+        assert_eq!(c.playing_column(c.layer(b).unwrap()), Some(2));
+        assert!(c.layer(b).unwrap().collection.is_none());
+        let cleared = c.layer(loose).unwrap();
+        assert_eq!(cleared.source, SourceSpec::None);
+        assert_eq!(cleared.transition.as_ref().unwrap().from, SourceSpec::Generator("plasma".into()));
+        assert_ne!(c.layer(routed).unwrap().source, SourceSpec::None);
+
+        c.trigger_column(0, 3.0);
+        assert_eq!(c.layer(a).unwrap().source, SourceSpec::None);
+        assert!(c.layer(b).unwrap().active_clip.is_some());
+        c.trigger_column(99, 4.0);
+        assert!(c.layer(b).unwrap().active_clip.is_some());
+    }
+
+    #[test]
+    fn column_status_follows_a_shared_clip_and_clears_on_manual_source_changes() {
+        let mut c = Composition::default();
+        let row = c.add_layer().id;
+        let other = c.add_layer().id;
+        c.place_clips(row, 2, vec![("Clip".into(), SourceSpec::Generator("plasma".into()))]);
+        let clip = c.layer(row).unwrap().clips[2].clone();
+        c.layer_mut(other).unwrap().play_clip(clip.clone(), 0.0, 0.0);
+        assert_eq!(c.playing_column(c.layer(other).unwrap()), Some(2));
+        c.trigger_column(2, 1.0);
+        assert_eq!(c.layer(row).unwrap().source, SourceSpec::None);
+        assert_eq!(c.layer(other).unwrap().source, SourceSpec::None);
+
+        let l = c.layer_mut(other).unwrap();
+        l.play_clip(clip, 2.0, 0.0);
+        l.set_generator("rings");
+        assert_eq!(c.playing_column(c.layer(other).unwrap()), None);
     }
 }
 
@@ -1171,5 +1369,47 @@ mod adopt_tests {
         assert_eq!(l.clips[12].name, "m9");
         assert_eq!(comp.clip_columns, 13);
         assert_ne!(l.clips[3].id, l.clips[4].id);
+    }
+}
+
+#[cfg(test)]
+mod move_clip_tests {
+    use super::*;
+
+    fn generator(name: &str) -> (String, SourceSpec) {
+        (name.into(), SourceSpec::Generator(name.into()))
+    }
+
+    #[test]
+    fn a_clip_moves_into_an_empty_cell_swaps_with_a_full_one_and_copies_with_a_new_id() {
+        let mut comp = Composition::default();
+        let a = comp.add_layer().id;
+        let b = comp.add_layer().id;
+        comp.place_clips(a, 0, vec![generator("plasma"), generator("solid")]);
+        let plasma = comp.layer(a).unwrap().clips[0].id;
+
+        assert!(comp.move_clip((a, 0), (b, 5), false));
+        assert!(comp.layer(a).unwrap().clips[0].is_empty());
+        assert_eq!(comp.layer(b).unwrap().clips[5].id, plasma, "a move keeps the clip (and its id)");
+        assert!(comp.clip_columns >= 6);
+
+        assert!(comp.move_clip((a, 1), (b, 5), false));
+        assert_eq!(comp.layer(b).unwrap().clips[5].name, "solid");
+        assert_eq!(comp.layer(a).unwrap().clips[1].id, plasma, "onto a full cell: the two swap");
+
+        assert!(comp.move_clip((b, 5), (a, 0), true));
+        let copy = &comp.layer(a).unwrap().clips[0];
+        assert_eq!(copy.name, "solid");
+        assert_ne!(copy.id, comp.layer(b).unwrap().clips[5].id, "a copy gets its own id");
+
+        // Its effects get their own ids too (a dial or a mapping on the copy moves the copy's).
+        let fx = comp.new_effect("invert").unwrap();
+        comp.layer_mut(b).unwrap().clips[5].effects.push(fx);
+        assert!(comp.move_clip((b, 5), (a, 7), true));
+        let (orig, copy) = (&comp.layer(b).unwrap().clips[5].effects[0], &comp.layer(a).unwrap().clips[7].effects[0]);
+        assert_ne!(orig.id, copy.id);
+
+        assert!(!comp.move_clip((b, 0), (a, 3), false), "nothing to move from an empty cell");
+        assert!(!comp.move_clip((a, 0), (a, 0), false));
     }
 }

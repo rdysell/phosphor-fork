@@ -17,6 +17,7 @@ fn strip(ui: &mut egui::Ui, id: u64, is_sel: bool, thumb: Option<egui::TextureId
 fn strip_with_menu(ui: &mut egui::Ui, id: u64, is_sel: bool, thumb: Option<egui::TextureId>, aspect: f32, lit: bool, name: RichText, menu: Option<&mut Option<super::LayerAction>>, body: impl FnOnce(&mut egui::Ui)) -> bool {
     let card_id = egui::Id::new(("mixer_strip", id));
     let bg = card_background(ui, card_id);
+    let renamable = menu.is_some();
     if let (Some(bg), Some(menu)) = (&bg, menu) {
         bg.right_menu(|ui| {
             if let Some(a) = super::layers::arrange_items(ui) {
@@ -33,7 +34,7 @@ fn strip_with_menu(ui: &mut egui::Ui, id: u64, is_sel: bool, thumb: Option<egui:
         ui.set_width(78.0);
         ui.vertical_centered(|ui| {
             clicked = thumbnail(ui, thumb, egui::vec2(72.0, 72.0 / aspect), lit).clicked();
-            strip_name(ui, name);
+            clicked |= strip_name(ui, name, renamable.then_some(id));
             body(ui);
         });
     });
@@ -44,9 +45,22 @@ fn strip_with_menu(ui: &mut egui::Ui, id: u64, is_sel: bool, thumb: Option<egui:
 /// A strip's name: always ONE line, cut with an ellipsis to the strip's width, the whole name on hover. (It used to be cut
 /// at 12 letters, which let wide letters or a wider Windows font wrap to a second row: the lane grew and pushed the faders
 /// and the fx count down.)
-fn strip_name(ui: &mut egui::Ui, name: RichText) {
+fn strip_name(ui: &mut egui::Ui, name: RichText, layer_id: Option<u64>) -> bool {
     let full = name.text().to_string();
-    ui.add(egui::Label::new(name).truncate()).on_hover_text(full);
+    let mut label = egui::Label::new(name).truncate();
+    if layer_id.is_some() {
+        label = label.sense(Sense::click());
+    }
+    let response = ui.add(label);
+    if let Some(id) = layer_id {
+        if response.double_clicked() {
+            crate::ui::ask_rename(ui.ctx(), ("mixer_rename", id), &full);
+        }
+        response.clone().on_hover_text(format!("{full} · Double-click to rename"));
+    } else {
+        response.clone().on_hover_text(full);
+    }
+    response.clicked()
 }
 
 /// "3 fx" under a strip's fader (lit when running, gray when bypassed; nothing with no effects).
@@ -114,6 +128,9 @@ pub(crate) fn mixer(ui: &mut egui::Ui, st: &mut State) {
                 }) {
                     *selected = Some(layer.id);
                 }
+                if let Some(name) = crate::ui::renamed(ui.ctx(), ("mixer_rename", id)) {
+                    layer.rename(name);
+                }
                 if let Some(a) = picked {
                     menu_act = Some((id, a));
                 }
@@ -174,11 +191,11 @@ fn crossfader(ui: &mut egui::Ui, st: &mut State) {
     let mut side: Option<bool> = None;
     let comp = &mut st.comp;
     let target = ControlTarget::App(phosphor_engine::AppControl::Crossfader);
-    let used = comp.layers.iter().any(|l| l.group != phosphor_engine::CrossGroup::None);
+    let used = !comp.column_cross_groups.is_empty() || comp.layers.iter().any(|l| l.group != phosphor_engine::CrossGroup::None);
     // (A toolbar: in a narrow Mixer, Auto, its time, the curve and Speed wrap under the crossfader instead of being cut off.)
     crate::ui::toolbar(ui, |ui| {
         // A and B are buttons: glide all the way to that side over the Auto-fade time, with its easing.
-        let a = crate::ui::command(ui, RichText::new("A").strong()).on_hover_text("Glide to A (the A layers) over the fade time; right-click to map it");
+        let a = crate::ui::command(ui, RichText::new("A").strong()).on_hover_text("Glide to A over the fade time · right-click to map it");
         if a.clicked() {
             side = Some(false);
         }
@@ -186,13 +203,13 @@ fn crossfader(ui: &mut egui::Ui, st: &mut State) {
         // (Double-click centers it: its default.)
         let width = (ui.available_width() - 360.0).clamp(120.0, 520.0);
         let r = Level::percent(&mut comp.crossfader, "Crossfader").default(0.5).target(target.clone()).width(width).show(ui);
-        let r = r.on_hover_text(if used { "Crossfader: left = A layers, right = B layers, center = both · double-click to center" } else { "Crossfader: set layers to A or B below" });
+        let r = r.on_hover_text(if used { "Crossfader: left = A, right = B · double-click to center" } else { "Assign A or B to layers below or to column headers in Clips" });
         value_bubble(ui, &r, match comp.crossfader {
             x if x < 0.01 => "A".to_string(),
             x if x > 0.99 => "B".to_string(),
             x => format!("A {:.0}% · B {:.0}%", phosphor_engine::CrossGroup::A.gain(x, comp.fader_curve) * 100.0, phosphor_engine::CrossGroup::B.gain(x, comp.fader_curve) * 100.0),
         });
-        let b = crate::ui::command(ui, RichText::new("B").strong()).on_hover_text("Glide to B (the B layers) over the fade time; right-click to map it");
+        let b = crate::ui::command(ui, RichText::new("B").strong()).on_hover_text("Glide to B over the fade time · right-click to map it");
         if b.clicked() {
             side = Some(true);
         }
@@ -228,7 +245,7 @@ mod tests {
             ui.vertical_centered(|ui| {
                 ui.set_width(78.0);
                 let before = ui.cursor().min;
-                strip_name(ui, RichText::new(name).strong());
+                strip_name(ui, RichText::new(name).strong(), None);
                 size = egui::vec2(ui.min_rect().width(), ui.cursor().min.y - before.y);
             });
         })

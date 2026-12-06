@@ -129,6 +129,30 @@ fn spawn(name: String, job: impl FnOnce() + Send + 'static) -> bool {
 }
 
 impl Engine {
+    /// Prepares the preview's imported shaders on the usual worker pool and shares their read-only textures.
+    pub fn sync_preview_shaders(&mut self, preview: &mut Engine, ids: &[String]) {
+        for id in ids {
+            let Some(desc) = shaders::custom_desc(id) else { continue };
+            let entry = desc.entry;
+            if shaders::is_external(entry) {
+                continue;
+            }
+            if self.ensure_module(entry) && self.gpu.custom_modules.contains_key(entry) {
+                if self.gpu.copy_custom_to(&mut preview.gpu, entry) {
+                    preview.plan_images.retain(|(name, _), _| *name != entry);
+                    preview.plan_images.extend(self.plan_images.iter().filter(|((name, _), _)| *name == entry)
+                        .map(|(key, image)| (*key, image.clone())));
+                }
+                preview.failed_modules.remove(entry);
+            } else {
+                // While the shader builds, skip its passes instead of looking it up in the built-in module.
+                preview.failed_modules.entry(entry).or_default();
+            }
+        }
+        preview.audio_wave.clone_from(&self.audio_wave);
+        preview.audio_fft.clone_from(&self.audio_fft);
+    }
+
     /// The picture formats a shader is built for: the 8-bit mix, deep colour's when the show uses it, and float
     /// when its passes keep float buffers (made with it, so its first draw in them doesn't build them mid-frame).
     fn formats_for(&self, plan: Option<&shaders::PassPlan>) -> Vec<wgpu::TextureFormat> {

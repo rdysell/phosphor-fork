@@ -691,6 +691,9 @@ pub fn update_window(ctx: &egui::Context, up: &mut Updater) {
     let (mut open, mut detached) = (up.window, up.detached);
     crate::ui::tool_window_placed(ctx, &format!("{} Update Phosphor", icon::ARROW_CIRCLE_UP), &mut open, &mut detached, 440.0, true, |ui| {
         ui.label(format!("You have Phosphor {}.", env!("CARGO_PKG_VERSION")));
+        if let Some(build) = option_env!("PHOSPHOR_BUILD_LABEL") {
+            crate::ui::hint(ui, format!("Running build {build}"));
+        }
         crate::ui::toggle(ui, &mut up.auto, "Install updates by themselves").on_hover_text("Phosphor checks when it opens and every hour; a new version downloads and installs in the background, and opens when you relaunch");
         #[cfg(not(target_arch = "wasm32"))]
         if current_bundle().and_then(|b| test_build(&b)).is_some() {

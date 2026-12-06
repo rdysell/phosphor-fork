@@ -149,7 +149,7 @@ impl Engine {
         desc: &'static crate::shaders::ShaderDesc,
         params: Vec<f32>,
         frame: &Frame,
-        fit: FitMode,
+        fit: LayerFit,
         opacity: f32,
         base: usize,
         current: &mut Option<usize>,

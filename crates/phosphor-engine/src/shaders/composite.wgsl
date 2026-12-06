@@ -125,11 +125,15 @@ fn fs_composite(in: VOut) -> @location(0) vec4f {
         uv = q / u.p[9].zw + vec2f(0.5);
     }
     // A corner pin (p[14].w = 1) fills its quad with the whole picture; a 3D placement (2) keeps the layer's fit.
-    let st = select(uv * u.uv_xform.xy + u.uv_xform.zw, uv, pinned && u.p[14].w < 1.5);
+    let quad = pinned && u.p[14].w < 1.5;
+    let zoom = u.p[15].x;
+    let zoomed = select(uv, (uv - vec2f(0.5)) / (1.0 + zoom) + vec2f(0.5), zoom > 0.0);
+    let st = select(zoomed * u.uv_xform.xy + u.uv_xform.zw, zoomed, quad);
     var s = sample_source(st);
     // Outside the picture, or cropped off (p[11] = left, right, top, bottom).
     let c = u.p[11];
-    if (any(st < vec2f(c.x, c.z)) || any(st > vec2f(1.0 - c.y, 1.0 - c.w))) {
+    if (any(st < vec2f(c.x, c.z)) || any(st > vec2f(1.0 - c.y, 1.0 - c.w))
+        || (quad && zoom > 0.0 && (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))))) {
         s = vec4f(0.0);
     }
     if (u.mode >= 10u && u.mode <= 12u) {

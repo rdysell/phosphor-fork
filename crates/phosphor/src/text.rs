@@ -281,17 +281,20 @@ pub fn render(style: &TextStyle, w: u32, h: u32) -> Result<image::RgbaImage, Str
     }
     let ring = if style.outline > 0.0 { dilate(&cover, w as usize, h as usize, (style.outline * px).round().max(1.0) as usize) } else { Vec::new() };
     let [r, g, b, a] = style.color;
+    let [edge_r, edge_g, edge_b] = style.outline_color;
+    let fill_opacity = a as f32 / 255.0;
     let mut img = image::RgbaImage::new(w, h);
     for (i, p) in img.pixels_mut().enumerate() {
-        let fill = cover[i] * a as f32 / 255.0;
-        let edge = ring.get(i).copied().unwrap_or(0.0) * (1.0 - fill);
+        let coverage = cover[i];
+        let fill = coverage * fill_opacity;
+        // Keep the outline outside the glyph even when its fill is transparent.
+        let edge = ring.get(i).copied().unwrap_or(0.0) * (1.0 - coverage);
         let alpha = fill + edge;
         if alpha <= 0.0 {
             continue;
         }
-        // Text color over a black outline.
-        let mix = |c: u8| ((c as f32 * fill) / alpha).round().min(255.0) as u8;
-        *p = image::Rgba([mix(r), mix(g), mix(b), (alpha * 255.0).round() as u8]);
+        let mix = |c: u8, e: u8| ((c as f32 * fill + e as f32 * edge) / alpha).round().min(255.0) as u8;
+        *p = image::Rgba([mix(r, edge_r), mix(g, edge_g), mix(b, edge_b), (alpha * 255.0).round() as u8]);
     }
     Ok(img)
 }
@@ -336,6 +339,30 @@ mod tests {
     }
 
     #[test]
+    fn transparent_fill_leaves_its_colored_outline() {
+        let solid = TextStyle { text: "TEST".into(), size: 0.35, ..Default::default() };
+        let mask = render(&solid, 320, 180).unwrap();
+        let mut outlined = TextStyle { color: [255, 255, 255, 0], outline: 0.06, outline_color: [30, 200, 80], ..solid };
+        let hollow = render(&outlined, 320, 180).unwrap();
+        outlined.color[3] = 128;
+        let translucent = render(&outlined, 320, 180).unwrap();
+        let mut inside = 0;
+        let mut outside_edge = 0;
+        for ((m, h), t) in mask.pixels().zip(hollow.pixels()).zip(translucent.pixels()) {
+            if m[3] == 255 {
+                inside += 1;
+                assert!(h[3] <= 1, "the middle of a letter should show through");
+                assert_eq!(t[3], 128, "the outline should not add opacity inside the letter");
+            } else if m[3] == 0 && h[3] == 255 {
+                outside_edge += 1;
+                assert_eq!(h.0, [30, 200, 80, 255]);
+                assert_eq!(h, t, "changing the fill should leave the outline visible");
+            }
+        }
+        assert!(inside > 100 && outside_edge > 100);
+    }
+
+    #[test]
     fn box_width_wraps_words_and_keeps_manual_breaks() {
         let style = TextStyle { text: "Hello world\r\n\r\nAgain".into(), box_width: Some(0.28), ..Default::default() };
         let manual = TextStyle { text: "Hello\nworld\n\nAgain".into(), box_width: None, ..style.clone() };
@@ -355,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn text_box_survives_layer_duplication_and_project_reload() {
+    fn text_style_survives_layer_duplication_and_project_reload() {
         use phosphor_engine::{Composition, SourceSpec};
 
         let mut comp = Composition::default();
@@ -366,7 +393,14 @@ mod tests {
         let template = layer.clone();
         let mut duplicate = comp.adopt_layer(template);
         assert_eq!(duplicate.source, SourceSpec::Text(original.clone()));
-        let edited = TextStyle { text: "Next title".into(), box_width: Some(0.4), ..original.clone() };
+        let edited = TextStyle {
+            text: "Next title".into(),
+            box_width: Some(0.4),
+            color: [255, 255, 255, 0],
+            outline: 0.06,
+            outline_color: [30, 200, 80],
+            ..original.clone()
+        };
         duplicate.source = SourceSpec::Text(edited.clone());
         let duplicate_id = duplicate.id;
         comp.layers.push(duplicate);

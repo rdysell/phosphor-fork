@@ -48,6 +48,8 @@ pub enum ModSource {
     LfoSquare,
     /// Sawtooth that restarts on every beat of the BPM clock.
     Beat,
+    /// A pulse on each beat of the BPM clock.
+    BeatPulse,
     /// A new random value every cycle (sample and hold).
     Random,
     /// An 8-step sequencer.
@@ -69,7 +71,7 @@ pub enum ModSource {
 }
 
 impl ModSource {
-    pub const ALL: [ModSource; 18] = [
+    pub const ALL: [ModSource; 19] = [
         ModSource::AudioLevel,
         ModSource::AudioLow,
         ModSource::AudioMid,
@@ -82,6 +84,7 @@ impl ModSource {
         ModSource::Exp,
         ModSource::LfoSquare,
         ModSource::Beat,
+        ModSource::BeatPulse,
         ModSource::Random,
         ModSource::SmoothRandom,
         ModSource::Noise,
@@ -101,6 +104,7 @@ impl ModSource {
             ModSource::LfoSaw => "Ramp (saw)",
             ModSource::LfoSquare => "LFO square",
             ModSource::Beat => "Beat (BPM)",
+            ModSource::BeatPulse => "Beat pulse (BPM)",
             ModSource::Random => "Random",
             ModSource::Steps => "Step sequencer",
             ModSource::AudioBeat => "Audio beat (kick)",
@@ -185,6 +189,9 @@ pub struct ParamMod {
 pub struct LayerState {
     pub id: u64,
     pub name: String,
+    /// Older projects did not mark renamed layers. Infer their policy from the saved name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_follows_source: Option<bool>,
     pub source: SourceSpec,
     pub enabled: bool,
     /// When any layer is soloed, only soloed layers reach the mix.
@@ -240,6 +247,8 @@ pub struct LayerState {
     pub loop_beats: f32,
     /// BPM sync: when > 0 the movie (or its loop) is stretched to last this many beats; speed follows the tempo.
     pub sync_beats: f32,
+    /// A brief zoom on each beat of the BPM clock, as a fraction of the display scale.
+    pub beat_pulse: f32,
     /// Clip slots, by column.
     pub clips: Vec<Clip>,
     /// Its named dials (each drives settings anywhere; Resolume's dashboard).
@@ -411,6 +420,7 @@ impl Default for LayerState {
         Self {
             id: 0,
             name: "Layer".into(),
+            name_follows_source: None,
             source: SourceSpec::None,
             enabled: true,
             solo: false,
@@ -446,6 +456,7 @@ impl Default for LayerState {
             loop_out: 1.0,
             loop_beats: 0.0,
             sync_beats: 0.0,
+            beat_pulse: 0.0,
             clips: Vec::new(),
             dials: Vec::new(),
             transition_secs: 0.5,
@@ -515,6 +526,7 @@ impl LayerState {
         if secs > 0.01 && self.source != SourceSpec::None {
             self.transition = Some(Transition {
                 from: self.source.clone(),
+                from_clip: self.active_clip,
                 from_values: self.generator_values.clone(),
                 start: now,
                 duration: secs,
@@ -546,10 +558,13 @@ impl LayerState {
         if let Some(o) = clip.opacity {
             self.opacity = o.clamp(0.0, 1.0);
         }
-        self.source = clip.source;
+        // So does one that stores a blend mode.
+        if let Some(b) = clip.blend {
+            self.blend = b;
+        }
+        self.replace_source(clip.source);
         self.generator_values = clip.generator_values;
         self.generator_mods = clip.mods;
-        // (The layer keeps its own name: see `Composition::set_layer_source`.)
         self.active_clip = Some(clip.id);
         self.playing = true;
         true
@@ -568,9 +583,39 @@ impl LayerState {
         }
     }
 
+    pub fn follows_source_name(&self) -> bool {
+        self.name_follows_source.unwrap_or_else(|| {
+            let name = self.name.trim();
+            name.is_empty() || name == "Layer" || name.strip_prefix("Layer ").is_some_and(|n| n.parse::<usize>().is_ok())
+        })
+    }
+
+    /// A user-supplied name stays in place on subsequent launches.
+    pub fn rename(&mut self, name: String) {
+        self.name = name;
+        self.name_follows_source = Some(false);
+    }
+
+    /// Replace the source and update the label of an automatically named layer.
+    pub fn replace_source(&mut self, source: SourceSpec) {
+        self.source = source;
+        self.active_clip = None;
+        self.refresh_source_name();
+    }
+
+    pub fn refresh_source_name(&mut self) {
+        if self.source != SourceSpec::None && self.follows_source_name() {
+            let label = self.source.label();
+            if !label.trim().is_empty() {
+                self.name = label;
+                self.name_follows_source = Some(true);
+            }
+        }
+    }
+
     pub fn set_generator(&mut self, id: &str) {
         if let Some(desc) = shaders::generator(id) {
-            self.source = SourceSpec::Generator(id.to_string());
+            self.replace_source(SourceSpec::Generator(id.to_string()));
             self.generator_values = desc.defaults();
             self.generator_mods.clear();
         }
