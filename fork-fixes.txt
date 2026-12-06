@@ -4,4 +4,7 @@ fork-tools
 fork-updater         # fork only, never upstream: updates come from the fork's own builds; the workflow that makes them
 isf-render-example   # fillinthe/phosphor#1: the isf_render example
 fix-open-comp        # new layers go into the comp you opened; clip grid comp names open a comp
+fix-report-crash-dates # fillinthe/phosphor#5: problem reports date crash.log entries, leave out ones already sent
+rob-work             # fork only (based on rob, not upstream main): clip grid drag / cut / paste, per-clip look and effects,
+                     # delete to archive, Column Preview panel and the rest of Phosphor 7. Split into fix branches to send upstream.
 # fix-leftover-cut  # upstream 0.5.43 (aedd814e): cut stays with its file — dropped from rob merges
