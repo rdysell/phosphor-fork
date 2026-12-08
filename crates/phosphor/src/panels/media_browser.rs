@@ -95,6 +95,20 @@ fn source_act(st: &mut State, act: SourceAct, acts: &mut Vec<MediaAct>, ctx: &eg
         SourceAct::NewCollection => acts.push(MediaAct::NewCollection(String::new(), None)),
         SourceAct::Unwatch(f) => acts.push(MediaAct::Unwatch(f)),
         SourceAct::DeleteCollection(c) => acts.push(MediaAct::DeleteCollection(c)),
+        SourceAct::MoveFollow(from, to) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let f = &mut st.media_view.following;
+                let at = |d: &str| f.accounts.iter().position(|a| a.dir().is_some_and(|p| p.to_string_lossy() == d));
+                if let (Some(i), Some(j)) = (at(&from), at(&to)) {
+                    let a = f.accounts.remove(i);
+                    f.accounts.insert(j, a);
+                    f.save();
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = (from, to);
+        }
         SourceAct::Unfollow(dir) => {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -171,15 +185,9 @@ fn tools(ui: &mut egui::Ui, st: &mut State) {
                 _ => "Videos and pictures",
             });
         });
-        crate::ui::field_menu(ui, label(icon::SLIDERS_HORIZONTAL, "View"), |ui| {
+        crate::ui::field_menu(ui, super::media::view_button_text(&st.media_view), |ui| {
             ui.set_min_width(200.0);
-            crate::ui::heading(ui, "Sort by");
-            crate::ui::toolbar(ui, |ui| {
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Name, "Name");
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Newest, "Newest");
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Type, "Type");
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Length, "Length");
-            });
+            super::media::sort_picker(ui, &mut st.media_view);
             Level::range(&mut st.media_view.tile, 72.0, 240.0, "Tile size")
                 .default(128.0)
                 .width(180.0)
@@ -356,7 +364,7 @@ fn browse(ui: &mut egui::Ui, st: &mut State, acts: &mut Vec<MediaAct>) {
         ),
     };
     if source != MediaSource::Recent {
-        super::media::sort_items(&mut shown, bin, view.sort);
+        super::media::sort_items(&mut shown, bin, view.sort, view.reverse);
     }
     let tile_w = view.tile;
 
@@ -408,9 +416,6 @@ fn browse(ui: &mut egui::Ui, st: &mut State, acts: &mut Vec<MediaAct>) {
         .rev()
         .map(|l| (l.id, l.name.clone()))
         .collect();
-    let click_target = super::media::plays_on_layer(st)
-        .and_then(|id| layers.iter().find(|(l, _)| *l == id))
-        .map(|(_, n)| n.clone());
     let mut playing: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for l in st.comp.layers.iter().filter(|l| l.enabled) {
@@ -420,13 +425,10 @@ fn browse(ui: &mut egui::Ui, st: &mut State, acts: &mut Vec<MediaAct>) {
             playing.entry(p.clone()).or_default().push(l.name.clone());
         }
     }
-    let uses = st.comp.media_uses();
     let picked = st.media_view.picked.clone();
     let targets = MediaTargets {
         layers: &layers,
-        click: click_target.as_deref(),
         playing: &playing,
-        uses: &uses,
         picked: picked.as_deref(),
     };
     let collections = st.comp.media_collections.clone();
