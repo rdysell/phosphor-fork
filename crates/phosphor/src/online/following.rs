@@ -64,7 +64,9 @@ impl Account {
 
     /// One of your own lists: X likes / bookmarks, Instagram saved (needs your name).
     pub fn mine(site: Site, feed: Feed, name: &str) -> Account {
-        Account { site, name: name.to_string(), feed, videos: false }
+        // Your own likes / bookmarks: what you picked, videos included (most of them are videos: owner, 2026-12-06,
+        // "it is not loading any of my new likes").
+        Account { site, name: name.to_string(), feed, videos: true }
     }
 
     /// Its folder's name and how it's listed: "@name (X)", "My likes (X)", "My saved (Instagram)".
@@ -480,7 +482,9 @@ fn fetch_accounts(f: &Following, wants: Vec<(Account, Fetch)>, ctx: Option<efram
                 {
                     cursors.insert(a.label(), next);
                 }
-                let new = save_new(a, &items, f.per_account)?;
+                let want = f.per_account.min(items.len()).max(1);
+                set(a.label(), format!("downloading 0 of {want}…"), 0);
+                let new = save_new(a, &items, f.per_account, &|n| set(a.label(), format!("downloading {n} of {want}…"), 0))?;
                 Ok((media, new))
             });
             match result {
@@ -503,7 +507,8 @@ fn fetch_accounts(f: &Following, wants: Vec<(Account, Fetch)>, ctx: Option<efram
 }
 
 /// Saves up to `count` of these clips that aren't here yet (in listing order: newest first). Returns how many.
-fn save_new(a: &Account, items: &[Item], count: usize) -> Result<usize, String> {
+/// `done(n)` after each one saved.
+fn save_new(a: &Account, items: &[Item], count: usize, done: &dyn Fn(usize)) -> Result<usize, String> {
     let dir = a.dir().ok_or("no downloads folder")?;
     let mut new = 0;
     for item in items {
@@ -512,6 +517,7 @@ fn save_new(a: &Account, items: &[Item], count: usize) -> Result<usize, String> 
         }
         if super::save_into(item, &dir)?.1 {
             new += 1;
+            done(new);
         }
     }
     Ok(new)

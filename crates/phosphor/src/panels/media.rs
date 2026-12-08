@@ -80,6 +80,8 @@ pub struct MediaView {
     /// Favorites / a collection (the classic view's filter; kept in step with `source`), or Videos / Pictures.
     pub filter: MediaFilter,
     pub sort: MediaSort,
+    /// The sort turned around (oldest first, Z to A, shortest first): click the picked sort again.
+    pub reverse: bool,
     pub by_folder: bool,
     pub tile: f32,
     /// What the grid shows (`media_sources`).
@@ -121,6 +123,7 @@ impl Default for MediaView {
             search: String::new(),
             filter: MediaFilter::All,
             sort: MediaSort::Name,
+            reverse: false,
             by_folder: true,
             tile: 128.0,
             source: Default::default(),
@@ -168,6 +171,27 @@ impl MediaView {
 }
 
 /// The files of `shown` that aren't marked Skip.
+/// Random: one of `shown` that can play now (not on a drive that's away, unless a copy plays) and wasn't one of the
+/// last picks (owner, 2026-12-06: "I have like 2000 clips and it chooses the same ones": picks of missing files
+/// failed and left the last clip up, and repeats came round often).
+fn random_fresh(st: &State, shown: &[usize]) -> Option<usize> {
+    use std::sync::Mutex;
+    static RECENT: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+    let path = |i: &usize| st.comp.media_bin.get(*i).map(|m| m.path.as_str()).unwrap_or("");
+    let can_play: Vec<usize> = shown.iter().copied().filter(|i| !crate::ui::file_away(path(i)) || crate::ui::plays_away(path(i))).collect();
+    let pool = if can_play.is_empty() { shown.to_vec() } else { can_play };
+    let mut recent = RECENT.lock().ok()?;
+    // Remember up to half the pool (at most 200), so nothing comes back until most of the rest has had a turn.
+    let keep = (pool.len() / 2).min(200);
+    let fresh: Vec<usize> = pool.iter().copied().filter(|i| !recent.iter().any(|r| r == path(i))).collect();
+    let pick = crate::app::dice().pick(if fresh.is_empty() { &pool } else { &fresh }).copied()?;
+    recent.push_back(path(&pick).to_string());
+    while recent.len() > keep.max(1) {
+        recent.pop_front();
+    }
+    Some(pick)
+}
+
 fn playable(st: &State, shown: &[usize]) -> Vec<usize> {
     shown.iter().copied().filter(|&i| st.comp.media_bin.get(i).is_some_and(|m| !m.skip)).collect()
 }
@@ -184,16 +208,20 @@ pub(crate) fn set_media_click_plays(on: bool) {
     CLICK_PLAYS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// What a click and a double-click on a tile do: (click, double-click). A skipped file only shows what it is.
-fn tile_acts(i: usize, skip: bool, click_plays: bool) -> (MediaAct, Option<MediaAct>) {
+/// What a click and a double-click on a tile do: (click, double-click). A skipped file does nothing (it opened its
+/// file info, which was jarring: owner, 2026-12-06); right-click › Play it again brings it back.
+fn tile_acts(i: usize, skip: bool, click_plays: bool) -> (Option<MediaAct>, Option<MediaAct>) {
     match (skip, click_plays) {
-        (true, _) => (MediaAct::Info(i), None),
-        (false, true) => (MediaAct::Assign(i), None),
-        (false, false) => (MediaAct::Pick(i), Some(MediaAct::Assign(i))),
+        (true, _) => (None, None),
+        (false, true) => (Some(MediaAct::Assign(i)), None),
+        (false, false) => (Some(MediaAct::Pick(i)), Some(MediaAct::Assign(i))),
     }
 }
 
 pub(crate) enum MediaAct {
+    /// The pointer is on this tile: with Auto-match on, its beat scan starts now, so a click plays it already
+    /// stretched to the beat (it started at its own speed and slowed when the scan came: owner, 2026-12-06).
+    Warm(usize),
     Assign(usize),
     /// Picked (framed), not played: a click with "A click in Media plays" off.
     Pick(usize),
@@ -297,15 +325,9 @@ fn media_classic(ui: &mut egui::Ui, st: &mut State) {
             }
         }
         // Sorting, grouping and tile size in one menu, so this row fits any column.
-        crate::ui::field_menu(ui, label(icon::SLIDERS_HORIZONTAL, "View"), |ui| {
+        crate::ui::field_menu(ui, super::media::view_button_text(&st.media_view), |ui| {
             ui.set_min_width(200.0);
-            crate::ui::heading(ui, "Sort by");
-            crate::ui::toolbar(ui, |ui| {
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Name, "Name");
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Newest, "Newest");
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Type, "Type");
-                crate::ui::pick_value(ui, &mut st.media_view.sort, MediaSort::Length, "Length");
-            });
+            super::media::sort_picker(ui, &mut st.media_view);
             crate::ui::toggle(ui, &mut st.media_view.by_folder, "Group by folder");
             Level::range(&mut st.media_view.tile, 72.0, 240.0, "Tile size").default(128.0).width(180.0).show(ui);
             crate::ui::toggle(ui, &mut st.media_view.classic, "Classic view").on_hover_text("One list with folders as groups (off: sources down the left)");
@@ -365,7 +387,7 @@ fn media_classic(ui: &mut egui::Ui, st: &mut State) {
         .map(|(i, _)| i)
         .collect();
     let bin = &st.comp.media_bin;
-    sort_items(&mut shown, bin, view.sort);
+    sort_items(&mut shown, bin, view.sort, view.reverse);
     let tile_w = view.tile;
     let groups: Vec<String> = if view.by_folder {
         let mut g: Vec<String> = Vec::new();
@@ -406,15 +428,13 @@ fn media_classic(ui: &mut egui::Ui, st: &mut State) {
 
     // Where a click plays (the selected layer, else a new one) and every layer for "Play on".
     let layers: Vec<(u64, String)> = st.comp.layers.iter().rev().map(|l| (l.id, l.name.clone())).collect();
-    let click_target = plays_on_layer(st).and_then(|id| layers.iter().find(|(l, _)| *l == id)).map(|(_, n)| n.clone());
     let mut playing: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for l in st.comp.layers.iter().filter(|l| l.enabled) {
         if let SourceSpec::Movie { path: Some(p), .. } | SourceSpec::Image { path: Some(p), .. } = &l.source {
             playing.entry(p.clone()).or_default().push(l.name.clone());
         }
     }
-    let uses = st.comp.media_uses();
-    let targets = MediaTargets { layers: &layers, click: click_target.as_deref(), playing: &playing, uses: &uses, picked: st.media_view.picked.as_deref(), archive: st.media_view.archive.as_deref() };
+    let targets = MediaTargets { layers: &layers, playing: &playing, picked: st.media_view.picked.as_deref(), archive: st.media_view.archive.as_deref() };
     let State { comp, thumbs, .. } = st;
     crate::ui::column_scroll(ui).auto_shrink(false).show(ui, |ui| {
         if comp.media_bin.is_empty() {
@@ -639,7 +659,14 @@ pub(crate) fn apply_acts(st: &mut State, acts: Vec<MediaAct>, now: f64) {
             st.notice = Some("That file is skipped: right-click it › Play it again to use it".into());
             continue;
         }
+        if let MediaAct::Warm(i) = act {
+            if let Some(path) = st.comp.media_bin.get(i).map(|m| m.path.clone()) {
+                st.warm_beat(&path);
+            }
+            continue;
+        }
         match act {
+            MediaAct::Warm(_) => {}
             MediaAct::Assign(i) => {
                 let Some(item) = st.comp.media_bin.get(i).cloned() else { continue };
                 let target = match plays_on_layer(st) {
@@ -754,7 +781,7 @@ pub(crate) fn apply_acts(st: &mut State, acts: Vec<MediaAct>, now: f64) {
             }
             MediaAct::RandomOne(shown) => {
                 let shown = playable(st, &shown);
-                let Some(i) = crate::app::dice().pick(&shown).copied() else { continue };
+                let Some(i) = random_fresh(st, &shown) else { continue };
                 let Some(item) = st.comp.media_bin.get(i).cloned() else { continue };
                 let target = match plays_on_layer(st) {
                     Some(id) => id,
@@ -843,11 +870,8 @@ pub(crate) fn apply_acts(st: &mut State, acts: Vec<MediaAct>, now: f64) {
 /// The layers a media file can be played on, and the one a click plays it on (None = a new layer).
 pub(crate) struct MediaTargets<'a> {
     pub layers: &'a [(u64, String)],
-    pub click: Option<&'a str>,
     /// Files on screen now (path → the layers showing them), marked on their tiles.
     pub playing: &'a std::collections::HashMap<String, Vec<String>>,
-    /// How many layers and clips use each file.
-    pub uses: &'a std::collections::HashMap<String, usize>,
     /// The tile last clicked (`MediaView::picked`).
     pub picked: Option<&'a str>,
     /// Where Delete moves files (`MediaView::archive`).
@@ -899,6 +923,9 @@ pub(crate) fn media_tile(
     } else if picked {
         Stroke::new(2.0, ui.visuals().strong_text_color())
     } else if resp.hovered() {
+        if !item.skip && crate::media::is_movie(&item.name) {
+            acts.push(MediaAct::Warm(i));
+        }
         Stroke::new(1.5, crate::theme::faint())
     } else {
         Stroke::new(1.0, crate::theme::line())
@@ -941,7 +968,7 @@ pub(crate) fn media_tile(
         p.text(thumb_rect.left_top() + egui::vec2(4.0, 3.0), egui::Align2::LEFT_TOP, icon::BOOKMARKS_SIMPLE, egui::FontId::proportional(11.0), crate::theme::over_picture(180));
     }
     // What comes with it when it plays: its own effects, changed speed / direction, a trim.
-    let comes_with = super::layers::badge_chip(p, thumb_rect, &media_extras(item));
+    super::layers::badge_chip(p, thumb_rect, &media_extras(item));
     // Star (registered after the tile so it gets the click).
     let star_rect = egui::Rect::from_min_size(thumb_rect.right_top() + egui::vec2(-22.0, 2.0), egui::vec2(20.0, 20.0));
     let star = ui.interact(star_rect, ui.id().with(("star", &item.path)), Sense::click());
@@ -959,27 +986,32 @@ pub(crate) fn media_tile(
     if star.clicked() {
         acts.push(MediaAct::Favorite(i));
     }
+    // Skip, top-left, the same way (owner, 2026-12-06: "instead of having to right click to do it all the time"):
+    // shown while the pointer is over the tile; on a skipped file it's the way back.
+    let skip_rect = egui::Rect::from_min_size(thumb_rect.left_top() + egui::vec2(2.0, 2.0), egui::vec2(20.0, 20.0));
+    let skip = ui.interact(skip_rect, ui.id().with(("skip", &item.path)), Sense::click());
+    if resp.hovered() || skip.hovered() {
+        let glyph = if item.skip { icon::PLAY } else { icon::PROHIBIT };
+        let color = if skip.hovered() { Color32::WHITE } else { crate::theme::over_picture(150) };
+        let p = ui.painter();
+        let font = egui::FontId::proportional(15.0);
+        p.text(skip_rect.center() + egui::vec2(0.5, 1.0), egui::Align2::CENTER_CENTER, glyph, font.clone(), Color32::from_black_alpha(160));
+        p.text(skip_rect.center(), egui::Align2::CENTER_CENTER, glyph, font, color);
+    }
+    if skip.on_hover_text(if item.skip { "Skipped: click to play it again" } else { "Skip it: stays here, dimmed, and never plays (Random, Shuffle, autopilot pass it by)" }).clicked() {
+        acts.push(MediaAct::Skip(i));
+    }
     let click_plays = media_click_plays();
     let (on_click, on_double) = tile_acts(i, item.skip, click_plays);
     match on_double {
         Some(a) if resp.double_clicked() => acts.push(a),
-        _ if resp.clicked() => acts.push(on_click),
+        _ if resp.clicked() => acts.extend(on_click),
         _ => {}
     }
-    let play = if click_plays { "Click" } else { "Double-click" };
-    let click = match (item.skip, targets.click) {
-        (true, _) => "Skipped: it stays here but doesn't play. Click: see what it is · right-click › Play it again".to_string(),
-        (false, Some(name)) => format!("{play}: play on \"{name}\" · drag onto any layer or clip slot · right-click: Play on…"),
-        (false, None) => format!("{play}: play on a new layer · drag onto any layer or clip slot · right-click: Play on…"),
-    };
-    let showing = on.map_or(String::new(), |ls| format!("\nOn screen now: {}", ls.join(", ")));
-    let used = match targets.uses.get(&item.path).copied().unwrap_or(0) {
-        0 => "\nNot used by any layer or clip".to_string(),
-        1 => "\nUsed by 1 layer or clip".to_string(),
-        n => format!("\nUsed by {n} layers and clips"),
-    };
-    let credit = item.credit.as_ref().map_or(String::new(), |c| format!("\nCredit: {}", c.line()));
-    resp.on_hover_text(format!("{}{credit}{comes_with}{showing}{used}\n{click}", item.path)).right_field_menu(|ui| {
+    // The pointer on a tile: its name only (the path, credit, uses and how-tos crowded every hover; owner, 2026-12-06).
+    // Everything else is in right-click › File info.
+    let tip = if item.skip { format!("{} (skipped)", item.name) } else { item.name.clone() };
+    resp.on_hover_text(tip).right_field_menu(|ui| {
         // (Skipped: nothing here plays it; "Play it again" below brings these back.)
         if !item.skip {
             ui.menu_button(label(icon::PLAY, "Play on"), |ui| {
@@ -1116,13 +1148,59 @@ pub(crate) fn media_extras(item: &phosphor_engine::MediaItem) -> Vec<(String, St
 
 /// Puts media bin items (indexes into `bin`) in `sort`'s order (Media panel and Media browser). Each name is
 /// lowered once, not on every comparison.
-pub(crate) fn sort_items(shown: &mut [usize], bin: &[phosphor_engine::MediaItem], sort: MediaSort) {
+pub(crate) fn sort_items(shown: &mut [usize], bin: &[phosphor_engine::MediaItem], sort: MediaSort, reverse: bool) {
     match sort {
         MediaSort::Name => shown.sort_by_cached_key(|i| bin[*i].name.to_lowercase()),
         MediaSort::Newest => shown.sort_by_key(|i| std::cmp::Reverse(*i)),
         MediaSort::Type => shown.sort_by_cached_key(|i| (!crate::media::is_movie(&bin[*i].name), bin[*i].name.to_lowercase())),
         MediaSort::Length => shown.sort_by_key(|i| length_key(&bin[*i])),
     }
+    if reverse {
+        shown.reverse();
+    }
+}
+
+impl MediaSort {
+    /// Its name, turned around when `reverse` ("Newest" → "Oldest").
+    pub(crate) fn words(self, reverse: bool) -> &'static str {
+        match (self, reverse) {
+            (MediaSort::Name, false) => "A to Z",
+            (MediaSort::Name, true) => "Z to A",
+            (MediaSort::Newest, false) => "Newest",
+            (MediaSort::Newest, true) => "Oldest",
+            (MediaSort::Type, false) => "Videos first",
+            (MediaSort::Type, true) => "Pictures first",
+            (MediaSort::Length, false) => "Longest",
+            (MediaSort::Length, true) => "Shortest",
+        }
+    }
+}
+
+/// The View menu's button: what the grid is sorted by, on the button (owner, 2026-12-05: "there should be
+/// indication of what view I am in").
+pub(crate) fn view_button_text(view: &MediaView) -> String {
+    let arrow = if view.reverse { icon::SORT_ASCENDING } else { icon::SORT_DESCENDING };
+    format!("{arrow} {}", view.sort.words(view.reverse))
+}
+
+/// "Sort by": the four sorts; clicking the picked one again turns it around.
+pub(crate) fn sort_picker(ui: &mut egui::Ui, view: &mut MediaView) {
+    crate::ui::heading(ui, "Sort by");
+    crate::ui::toolbar(ui, |ui| {
+        for (sort, name) in [(MediaSort::Name, "Name"), (MediaSort::Newest, "Date"), (MediaSort::Type, "Type"), (MediaSort::Length, "Length")] {
+            let on = view.sort == sort;
+            let text = if on { format!("{name} {}", if view.reverse { icon::ARROW_UP } else { icon::ARROW_DOWN }) } else { name.to_string() };
+            if crate::ui::pick_item(ui, on, text).on_hover_text(if on { "Click again to turn the order around" } else { "Sort by this" }).clicked() {
+                if on {
+                    view.reverse = !view.reverse;
+                } else {
+                    view.sort = sort;
+                    view.reverse = false;
+                }
+            }
+        }
+    });
+    crate::ui::hint(ui, view.sort.words(view.reverse));
 }
 
 pub(crate) fn length_key(m: &phosphor_engine::MediaItem) -> std::cmp::Reverse<i64> {
@@ -1153,10 +1231,10 @@ mod click_tests {
     /// file only ever shows what it is.
     #[test]
     fn a_click_picks_and_a_double_click_plays() {
-        assert!(matches!(tile_acts(3, false, false), (MediaAct::Pick(3), Some(MediaAct::Assign(3)))));
-        assert!(matches!(tile_acts(3, false, true), (MediaAct::Assign(3), None)));
-        assert!(matches!(tile_acts(3, true, false), (MediaAct::Info(3), None)));
-        assert!(matches!(tile_acts(3, true, true), (MediaAct::Info(3), None)));
+        assert!(matches!(tile_acts(3, false, false), (Some(MediaAct::Pick(3)), Some(MediaAct::Assign(3)))));
+        assert!(matches!(tile_acts(3, false, true), (Some(MediaAct::Assign(3)), None)));
+        assert!(matches!(tile_acts(3, true, false), (None, None)));
+        assert!(matches!(tile_acts(3, true, true), (None, None)));
     }
 }
 

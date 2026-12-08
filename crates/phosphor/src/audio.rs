@@ -43,6 +43,22 @@ impl Envelope {
 }
 
 
+/// A tempo put in the range dance music is felt in (78 to 156 BPM) by halving or doubling: kicks heard on the
+/// off-beats too read as twice the tempo, and the clock jumped between the two (owner, 2026-12-06: "jumping all over").
+pub fn dance_range(bpm: f32) -> f32 {
+    let mut b = bpm;
+    if !(b.is_finite() && b > 0.0) {
+        return bpm;
+    }
+    while b >= 156.0 {
+        b /= 2.0;
+    }
+    while b < 78.0 {
+        b *= 2.0;
+    }
+    b
+}
+
 /// Kick/beat detection from low-frequency energy, plus a tempo estimate.
 ///
 /// Any bass attack can be a detected beat, so a bass line between the kicks makes the gaps between detected beats
@@ -208,10 +224,11 @@ impl BeatTracker {
         let base = match self.pulse_period() {
             Some(p) => p,
             None => {
-                // Not enough rhythm heard yet: the typical gap between neighbouring beats.
+                // Not enough rhythm heard yet: the typical gap between neighbouring beats, in the range dance music
+                // is felt in (a bass note between the kicks would read as twice the tempo).
                 let mut gaps: Vec<f32> = self.beat_times.iter().zip(self.beat_times.iter().skip(1)).map(|(a, b)| (b - a) as f32).collect();
                 gaps.sort_by(|a, b| a.total_cmp(b));
-                gaps[gaps.len() / 2]
+                60.0 / dance_range(60.0 / gaps[gaps.len() / 2].max(0.01))
             }
         };
         let times: Vec<f64> = self.beat_times.iter().copied().collect();

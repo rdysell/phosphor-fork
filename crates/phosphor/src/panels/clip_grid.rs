@@ -24,6 +24,8 @@ pub(crate) struct Grid {
     preview_column: Option<usize>,
     column_sides: Vec<CrossGroup>,
     playing_voices: std::collections::HashSet<(u64, usize)>,
+    /// Keys 1–9 play the lit bank's columns (`LaunchSettings::number_keys`).
+    pub number_keys: bool,
 }
 
 /// Which of the first `cols` columns have a clip playing on some layer.
@@ -71,6 +73,7 @@ impl Grid {
             preview_column: st.column_preview.as_ref().map(|preview| preview.column),
             column_sides: (0..cols).map(|col| st.comp.column_cross_group(col)).collect(),
             playing_voices: st.comp.playing_column_voices().collect(),
+            number_keys: st.comp.launch.number_keys,
         }
     }
 }
@@ -122,6 +125,10 @@ pub(crate) struct RowOut {
     pub favorite: Option<(u64, usize)>,
     /// Stop this layer's clip (`MASTER_ID`: every layer's).
     pub stop: Option<u64>,
+    /// Columns to delete (a header's right-click menu).
+    pub delete_columns: Option<Vec<usize>>,
+    /// Keys 1–9 play columns, switched on / off.
+    pub number_keys: Option<bool>,
     /// A clip dragged from one cell to another: (from, to, copy).
     pub move_clip: Option<((u64, usize), (u64, usize), bool)>,
 }
@@ -248,6 +255,31 @@ pub(crate) fn transport_bar(ui: &mut egui::Ui, st: &mut State) {
     });
 }
 
+/// Temp data: the columns picked with Shift / Cmd-click on their headers (to delete several).
+fn picked_columns_key() -> egui::Id {
+    egui::Id::new("clip_columns_picked")
+}
+
+/// The column headers kept in sight while the rows scroll under them: drawn above the grid's scroll area (`grid_id`),
+/// following its sideways scroll. Returns the sideways offset the grid should take this frame (to bring the playing
+/// column into sight), if any.
+pub(crate) fn sticky_headers(ui: &mut egui::Ui, grid_id: egui::Id, grid: &Grid, head_w: f32, out: &mut RowOut) -> Option<f32> {
+    let state = egui::scroll_area::State::load(ui.ctx(), grid_id);
+    let x = state.map_or(0.0, |s| s.offset.x);
+    // "Playing: column N" asked to bring it into sight: the grid scrolls there (the headers follow it).
+    // (The headers take the request off when they draw.)
+    let want = ui.ctx().data(|d| d.get_temp::<usize>(egui::Id::new(SCROLL_TO_LIVE)));
+    let step = grid.cell.x + ui.spacing().item_spacing.x;
+    let target = want.map(|c| (head_w + ui.spacing().item_spacing.x + c as f32 * step - ui.available_width() / 2.0 + grid.cell.x / 2.0).max(0.0));
+    egui::ScrollArea::horizontal()
+        .id_salt(("clip_headers", grid_id))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .scroll_source(egui::scroll_area::ScrollSource::NONE)
+        .horizontal_scroll_offset(target.unwrap_or(x))
+        .show(ui, |ui| column_headers(ui, grid, head_w, out));
+    target
+}
+
 /// The column headers: each triggers its whole column (`head_w` = the width of the layer strips before them).
 pub(crate) fn column_headers(ui: &mut egui::Ui, grid: &Grid, head_w: f32, out: &mut RowOut) {
     ui.horizontal_top(|ui| {
@@ -265,12 +297,12 @@ pub(crate) fn column_headers(ui: &mut egui::Ui, grid: &Grid, head_w: f32, out: &
         let scroll = ui.ctx().data_mut(|d| d.remove_temp::<usize>(egui::Id::new(SCROLL_TO_LIVE)));
         let mut hidden = None;
         for c in 0..grid.cols {
-            let keyed = c / CLIP_PAGE_SIZE == grid.bank;
+            let keyed = grid.number_keys && c / CLIP_PAGE_SIZE == grid.bank;
             let live = grid.live.get(c).copied().unwrap_or(false);
             let mut tip = if keyed {
-                format!("Play or stop this column (key {}) · other playing columns stay on · right-click to Learn", c % CLIP_PAGE_SIZE + 1)
+                format!("Play or stop this column (key {}) · other playing columns stay on · Shift-click to pick several · right-click to Learn or delete", c % CLIP_PAGE_SIZE + 1)
             } else {
-                "Play or stop this column · other playing columns stay on · right-click to Learn".to_string()
+                "Play or stop this column · other playing columns stay on · Shift-click to pick several · right-click to Learn or delete".to_string()
             };
             if live {
                 tip = format!("Playing now. {tip}");
@@ -293,11 +325,41 @@ pub(crate) fn column_headers(ui: &mut egui::Ui, grid: &Grid, head_w: f32, out: &
                 if Some(c) == scroll {
                     head.scroll_to_me(Some(egui::Align::Center));
                 }
+                // Shift / Cmd-click picks columns (several, to delete them together); a plain click plays the column.
+                let mut picked: Vec<usize> = ui.ctx().data(|d| d.get_temp(picked_columns_key())).unwrap_or_default();
                 if head.clicked() {
-                    out.column = Some(c);
+                    if ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+                        match picked.iter().position(|x| *x == c) {
+                            Some(k) => {
+                                picked.remove(k);
+                            }
+                            None => picked.push(c),
+                        }
+                    } else {
+                        picked.clear();
+                        out.column = Some(c);
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(picked_columns_key(), picked.clone()));
+                }
+                if picked.contains(&c) {
+                    ui.painter().rect_stroke(head.rect, 4.0, egui::Stroke::new(2.0, crate::theme::accent()), egui::StrokeKind::Inside);
                 }
                 mapped_badge(ui, &head, &ControlTarget::TriggerColumn(c));
-                head.right_menu(|ui| learn_items(ui, &ControlTarget::TriggerColumn(c)));
+                head.right_menu(|ui| {
+                    learn_items(ui, &ControlTarget::TriggerColumn(c));
+                    ui.separator();
+                    let mut keys = grid.number_keys;
+                    if toggle(ui, &mut keys, format!("Keys 1–{CLIP_PAGE_SIZE} play columns")).on_hover_text("Off: the number keys are free; map any key to a column with Learn above").changed() {
+                        out.number_keys = Some(keys);
+                    }
+                    let these = if picked.contains(&c) && picked.len() > 1 { picked.clone() } else { vec![c] };
+                    let words = if these.len() > 1 { format!("Delete {} columns", these.len()) } else { format!("Delete column {}", c + 1) };
+                    if grid.cols > 1 && danger_button(ui, label(icon::TRASH, &words)).on_hover_text("Their clips on every layer go; the columns after move left (Undo brings them back)").clicked() {
+                        out.delete_columns = Some(these);
+                        ui.ctx().data_mut(|d| d.remove_temp::<Vec<usize>>(picked_columns_key()));
+                        ui.close();
+                    }
+                });
 
                 let previewing = grid.preview_column == Some(c);
                 let glyph = if previewing { icon::STOP } else { icon::PLAY };
@@ -526,6 +588,14 @@ pub(crate) fn clip_still(thumbs: &mut crate::thumbs::Thumbs, ctx: &egui::Context
 
 /// Applies clip edits and selection, and plays or stops a column when its header was clicked.
 pub(crate) fn apply_row_out(ui: &egui::Ui, st: &mut State, out: RowOut, now: f64) {
+    if let Some(cols) = &out.delete_columns {
+        st.comp.delete_columns(cols);
+        // (The columns after moved left: a preview of one of them would show another now.)
+        st.column_preview = None;
+    }
+    if let Some(on) = out.number_keys {
+        st.comp.launch.number_keys = on;
+    }
     if let Some(id) = out.stop {
         st.stop_clips(id, now);
     }
@@ -762,7 +832,7 @@ mod tests {
             cols: 5, bank: 0, cell: egui::vec2(96.0, 70.0), aspect: 16.0 / 9.0, thumb_h: 135,
             drag_at: None, adding: false, selected_clip: None, has_layers: true,
             live: vec![true, false, false, false, false], populated: vec![true; 5], preview_column: None,
-            column_sides: vec![Default::default(); 5], playing_voices: Default::default(),
+            column_sides: vec![Default::default(); 5], playing_voices: Default::default(), number_keys: true,
         };
         let clips = [TriggerMode::Normal, TriggerMode::Toggle, TriggerMode::Flash, TriggerMode::Piano].into_iter().enumerate()
             .map(|(i, trigger)| Clip { id: i as u64 + 20, source: SourceSpec::Generator("solid".into()), trigger, ..Default::default() }).collect();
@@ -806,7 +876,7 @@ mod tests {
             cols: 4, bank: 0, cell: egui::vec2(96.0, 70.0), aspect: 16.0 / 9.0, thumb_h: 135,
             drag_at: None, adding: false, selected_clip: None, has_layers: true,
             live: vec![false; 4], populated: vec![true; 4], preview_column: None,
-            column_sides: vec![Default::default(); 4], playing_voices: Default::default(),
+            column_sides: vec![Default::default(); 4], playing_voices: Default::default(), number_keys: true,
         };
         let clips = vec![Clip { id: 20, source: SourceSpec::Generator("solid".into()), ..Default::default() }];
         let mut layer = LayerState { id: 8, clips, ..Default::default() };
@@ -856,7 +926,7 @@ mod tests {
             cols: 4, bank: 0, cell: egui::vec2(96.0, 70.0), aspect: 16.0 / 9.0, thumb_h: 135,
             drag_at: None, adding: false, selected_clip: None, has_layers: true,
             live: vec![false; 4], populated: vec![true; 4], preview_column: None,
-            column_sides: vec![Default::default(); 4], playing_voices: Default::default(),
+            column_sides: vec![Default::default(); 4], playing_voices: Default::default(), number_keys: true,
         };
         let clips = vec![Clip { id: 20, source: SourceSpec::Generator("solid".into()), ..Default::default() }];
         let mut layer = LayerState { id: 8, clips, source: SourceSpec::Generator("plasma".into()), ..Default::default() };
@@ -897,7 +967,7 @@ mod tests {
             cols: 2, bank: 0, cell: egui::vec2(96.0, 70.0), aspect: 16.0 / 9.0, thumb_h: 135,
             drag_at: None, adding: false, selected_clip: None, has_layers: true,
             live: vec![true, false], populated: vec![true; 2], preview_column: None,
-            column_sides: vec![CrossGroup::None; 2], playing_voices: Default::default(),
+            column_sides: vec![CrossGroup::None; 2], playing_voices: Default::default(), number_keys: true,
         };
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 120.0));
         let paint = |grid: &Grid, events| {

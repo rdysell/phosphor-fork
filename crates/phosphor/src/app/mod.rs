@@ -138,6 +138,9 @@ const KEY_RECENT_PROJECTS: &str = "recent_projects";
 /// In-window menu clicks, queued for `menu_actions`.
 pub const MENU_REQUEST: &str = "phosphor_menu_request";
 const KEY_PROJECT_PATH: &str = "project_path";
+/// How the last run ended: "1" = with changes not saved to its file (asked about at the next launch), "discard" =
+/// the user quit without saving (the saved file opens next time), "" = saved.
+const KEY_QUIT_UNSAVED: &str = "quit_unsaved";
 const KEY_AUTOSAVE: &str = "autosave";
 /// Cache settings: days unused before the clean-up removes a clip copy or thumbnail (0 = never), and the most the
 /// clip copies may take, in GB.
@@ -300,6 +303,9 @@ pub struct State {
     pub milkdrop: crate::milkdrop::Visualizers,
     #[cfg(not(target_arch = "wasm32"))]
     pub gdrop: crate::gdrop::GDrops,
+    /// The G-Drop tiles' stills and live preview (Inputs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub gdrop_previews: crate::gdrop::Previews,
     /// 3D models shown as points (Designer).
     pub models: crate::models::Models,
     /// Data boxes (readings, web, timers, tables) and events (the desktop app: they read files, threads and the web).
@@ -890,6 +896,11 @@ impl State {
     }
 
     /// The project has edits since it was opened or last saved (an edit still settling counts too).
+    /// The project counts as edited until it's saved (changes kept from the last run).
+    pub fn mark_unsaved(&mut self) {
+        self.saved_generation = u64::MAX;
+    }
+
     pub fn edited(&self) -> bool {
         self.history.generation() != self.saved_generation || self.history.edit_pending()
     }
@@ -1353,6 +1364,10 @@ pub struct PhosphorApp {
     /// A show-ending action waiting for its "are you sure?" (`guard`), and a quit that has had its yes.
     guarded: Option<guard::Guarded>,
     quit_confirmed: bool,
+    /// Quit without saving was picked: the saved file opens next time (`KEY_QUIT_UNSAVED`).
+    discard_on_quit: bool,
+    /// The last run ended with unsaved changes to this file: keep them, or open the saved file (asked at launch).
+    unsaved_at_start: Option<String>,
     gather_windows: bool,
     remote_published: f64,
     #[cfg(not(target_arch = "wasm32"))]

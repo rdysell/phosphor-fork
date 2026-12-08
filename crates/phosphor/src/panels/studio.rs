@@ -31,6 +31,16 @@ struct ViewState {
     drawing_line: bool,
     /// Center the view on this output point next frame (Zoom to slice; the pan needs the canvas size).
     zoom_to: Option<[f32; 2]>,
+    /// Rulers along the canvas, and the guides dragged out of them.
+    rulers: bool,
+}
+
+impl ViewState {
+    /// Output `key`'s view (its canvas settings), or a fresh one. (PHOSPHOR_STUDIO_RULERS=1: rulers on, for bench
+    /// pictures.)
+    fn of(ctx: &egui::Context, key: egui::Id) -> ViewState {
+        ctx.data(|d| d.get_temp(key)).unwrap_or(ViewState { zoom: 1.0, snap: false, rulers: std::env::var_os("PHOSPHOR_STUDIO_RULERS").is_some(), ..Default::default() })
+    }
 }
 
 /// Temp-data key: when the Studio was last drawn ("Only selected" ends when it's off screen).
@@ -48,6 +58,10 @@ enum TreeAction {
     ImportMask(u64),
     /// A mask drawn by hand on output `.0` (output space points).
     DrawnMask(u64, Vec<[f32; 2]>),
+    /// A mask traced point by point: exactly these corners.
+    TracedMask(u64, Vec<[f32; 2]>),
+    /// A slice in a shape (triangle, circle, star…): a slice cut by a mask of that shape riding on it.
+    ShapedSlice(u64, MaskShape),
     /// A line slice drawn by hand on output `.0`.
     DrawnLine(u64, Vec<[f32; 2]>),
     Duplicate(u64),
@@ -70,7 +84,7 @@ pub(crate) fn studio(ui: &mut egui::Ui, st: &mut State) {
     if !st.comp.outputs.iter().any(|o| o.id == st.mapping_output) {
         st.mapping_output = st.primary_output();
     }
-    output_strip(ui, st, 64.0);
+    output_strip(ui, st, 44.0);
     ui.separator();
     let layout = egui::Layout::top_down(egui::Align::Min);
     // Each part in its own clipped area, so nothing spills into its neighbor.
@@ -95,29 +109,84 @@ pub(crate) fn studio(ui: &mut egui::Ui, st: &mut State) {
         return;
     }
     let full = ui.available_rect_before_wrap();
-    let left_w = 230.0f32.min(full.width() * 0.22);
-    let right_w = 340.0f32.min(full.width() * 0.3);
+    // MadMapper's way (owner's pick, layout A, 2026-12-05): on the left the list of surfaces with what the picked one
+    // is under it; the Input and Output views take the rest. Drag the dividers (double-click: back to the default).
+    let left_id = egui::Id::new("studio_left_w");
+    let ctx = ui.ctx().clone();
+    let stored = |id: egui::Id, default: f32| ctx.data_mut(|d| *d.get_persisted_mut_or(id, default));
+    let left_now = stored(left_id, 380.0);
+    let left_max = (full.width() - 420.0).max(240.0);
+    let left_w = crate::ui::dragged_width(ui, left_id, full.left() + left_now.min(left_max) + 4.0, full.y_range(), 380.0, egui::Rangef::new(260.0, left_max), false);
     let left = egui::Rect::from_min_size(full.min, egui::vec2(left_w, full.height()));
-    let right = egui::Rect::from_min_max(egui::pos2(full.right() - right_w, full.top()), full.max);
-    let center = egui::Rect::from_min_max(egui::pos2(left.right() + 8.0, full.top()), egui::pos2(right.left() - 8.0, full.bottom()));
-    tree(&mut part(ui, left), st);
+    let list_id = egui::Id::new("studio_list_h");
+    let list_now = stored(list_id, full.height() * 0.6);
+    let list_max = (full.height() - 160.0).max(140.0);
+    let list_h = crate::ui::dragged_height(ui, list_id, full.top() + list_now.min(list_max) + 4.0, left.x_range(), full.height() * 0.6, egui::Rangef::new(120.0, list_max));
+    let list = egui::Rect::from_min_size(left.min, egui::vec2(left_w, list_h));
+    let props = egui::Rect::from_min_max(egui::pos2(left.left(), list.bottom() + 8.0), left.max);
+    let center = egui::Rect::from_min_max(egui::pos2(left.right() + 8.0, full.top()), full.max);
+    tree(&mut part(ui, list), st);
+    properties(&mut part(ui, props), st);
     canvases(&mut part(ui, center), st);
-    properties(&mut part(ui, right), st);
-    let p = ui.painter();
-    p.vline(left.right() + 4.0, full.y_range(), Stroke::new(1.0, crate::theme::line()));
-    p.vline(right.left() - 4.0, full.y_range(), Stroke::new(1.0, crate::theme::line()));
     ui.allocate_rect(full, Sense::hover());
 }
 
 /// The selected output's slices and masks (outputs themselves are in the strip above).
 fn tree(ui: &mut egui::Ui, st: &mut State) {
     let mut action = None;
-    ui.horizontal_wrapped(|ui| {
-        venue_menu(ui, st);
-        super::mapping::svg_menu(ui, st);
-        #[cfg(not(target_arch = "wasm32"))]
-        super::mapping::import_mask_button(ui, st);
-        outputs_actions(ui, st);
+    // The header (MadMapper's way): "Surfaces", then what can be added, then the rest in a ⋯ menu.
+    let oid = st.mapping_output;
+    crate::ui::toolbar(ui, |ui| {
+        ui.label(RichText::new("Surfaces").strong());
+        ui.add_space(4.0);
+        let State { comp, selected_surface, .. } = &mut *st;
+        if let Some(o) = comp.outputs.iter_mut().find(|o| o.id == oid) {
+            // What can be added, one row of icons (their words on hover); drawing by hand is on the Output view.
+            if crate::ui::small_command(ui, icon::POLYGON).on_hover_text("Add a slice: a picture surface you can corner-pin and warp").clicked() {
+                action = Some(TreeAction::AddSlice(o.id));
+            }
+            ui.menu_button(icon::SHAPES, |ui| {
+                crate::ui::hint(ui, "A slice in a shape (cut by a mask riding on it)");
+                for &shape in <MaskShape as phosphor_engine::Choice>::OPTIONS.iter().filter(|s| **s != MaskShape::Rectangle) {
+                    if crate::ui::command(ui, format!("{} slice", shape.name())).clicked() {
+                        action = Some(TreeAction::ShapedSlice(o.id, shape));
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Add a slice in a shape: circle, triangle, star…");
+            ui.separator();
+            ui.menu_button(RichText::new(icon::SELECTION_PLUS).color(MASK_COLOR), |ui| {
+                let vkey = egui::Id::new(("studio_view", o.id));
+                if crate::ui::command(ui, label(icon::PEN_NIB, "Draw one by hand")).on_hover_text("Click point by point on the Output view (or drag freehand)").clicked() {
+                    let mut vs = ViewState::of(ui.ctx(), vkey);
+                    (vs.drawing, vs.drawing_line) = (true, false);
+                    ui.ctx().data_mut(|d| d.insert_temp(vkey, vs));
+                    ui.close();
+                }
+                ui.separator();
+                let slice = o.mapping.slice_of(*selected_surface).map(|s| (s.id, s.name.clone()));
+                if let Some((shape, on)) = super::mapping::mask_shape_items(ui, slice.as_ref().map(|(id, name)| (*id, name.as_str()))) {
+                    action = Some(TreeAction::AddMask(o.id, shape, on));
+                }
+                if import_mask_item(ui) {
+                    action = Some(TreeAction::ImportMask(o.id));
+                }
+            })
+            .response
+            .on_hover_text("Add a mask: a shape, one drawn by hand, or masks from a drawing or picture");
+            super::stage_photo::add_button(ui, o);
+        }
+        ui.menu_button(icon::DOTS_THREE, |ui| {
+            venue_menu(ui, st);
+            super::mapping::svg_menu(ui, st, true);
+            #[cfg(not(target_arch = "wasm32"))]
+            super::mapping::import_mask_button(ui, st);
+            outputs_actions(ui, st);
+        })
+        .response
+        .on_hover_text("More: venues (save / load the whole mapping), SVG / EPS, import masks, identify the screens, every output to its screen");
     });
     ui.separator();
     let State { comp, selected_surface, mapping_output, .. } = st;
@@ -132,6 +201,7 @@ fn tree(ui: &mut egui::Ui, st: &mut State) {
             });
             let mut acts = Vec::new();
             super::slice_tree::slice_rows(ui, &mut o.mapping, selected_surface, &mut acts);
+            super::stage_photo::tree_row(ui, o, selected_surface);
             for a in acts {
                 use super::slice_tree::SliceAct;
                 match a {
@@ -144,21 +214,6 @@ fn tree(ui: &mut egui::Ui, st: &mut State) {
                     SliceAct::DuplicateGroup(id) => action = Some(TreeAction::DuplicateGroup(o.id, id)),
                 }
             }
-            crate::ui::toolbar(ui, |ui| {
-                ui.add_space(14.0);
-                if crate::ui::small_command(ui, label(icon::PLUS, "Slice")).clicked() {
-                    action = Some(TreeAction::AddSlice(o.id));
-                }
-                ui.menu_button(label(icon::PLUS, "Mask"), |ui| {
-                    let slice = o.mapping.slice_of(*selected_surface).map(|s| (s.id, s.name.clone()));
-                    if let Some((shape, on)) = super::mapping::mask_shape_items(ui, slice.as_ref().map(|(id, name)| (*id, name.as_str()))) {
-                        action = Some(TreeAction::AddMask(o.id, shape, on));
-                    }
-                    if import_mask_item(ui) {
-                        action = Some(TreeAction::ImportMask(o.id));
-                    }
-                });
-            });
             ui.add_space(6.0);
         }
     });
@@ -166,22 +221,32 @@ fn tree(ui: &mut egui::Ui, st: &mut State) {
         st.switch_layout(id, ui.input(|i| i.time));
         return;
     }
-    apply_action(st, action);
+    apply_action(ui.ctx(), st, action);
 }
 
 /// Adds, duplicates and deletes slices and masks (tree and canvas menus).
-fn apply_action(st: &mut State, action: Option<TreeAction>) {
+fn apply_action(ctx: &egui::Context, st: &mut State, action: Option<TreeAction>) {
     let canvas = (st.comp.width, st.comp.height);
     // Anything new goes into the layout showing now.
     let added = match &action {
-        Some(TreeAction::AddSlice(o) | TreeAction::AddSliceAt(o, _) | TreeAction::AddMask(o, _, _) | TreeAction::DrawnMask(o, _) | TreeAction::DrawnLine(o, _)) => Some(*o),
+        Some(TreeAction::AddSlice(o) | TreeAction::AddSliceAt(o, _) | TreeAction::AddMask(o, _, _) | TreeAction::DrawnMask(o, _) | TreeAction::TracedMask(o, _) | TreeAction::ShapedSlice(o, _) | TreeAction::DrawnLine(o, _)) => Some(*o),
         _ => None,
     };
+    // Where it goes: the group or layout clicked last; else the group of the slice or mask picked now; else the
+    // layout showing.
+    let before = st.selected_surface;
+    let into = added.and_then(|oid| st.comp.outputs.iter().find(|o| o.id == oid)).and_then(|o| {
+        let exists = |g: u64| o.mapping.groups.iter().any(|x| x.id == g);
+        super::slice_tree::into(ctx)
+            .filter(|g| exists(*g))
+            .or_else(|| before.and_then(|id| o.mapping.surfaces.iter().find(|s| s.id == id).map(|s| s.group).or_else(|| o.mapping.masks.iter().find(|m| m.id == id).map(|m| m.group))).flatten())
+            .or_else(|| o.mapping.current_layout())
+    });
     apply(st, action, canvas);
     if let (Some(oid), Some(id)) = (added, st.selected_surface)
         && let Some(o) = st.comp.output_mut(oid)
     {
-        let layout = o.mapping.current_layout();
+        let layout = into;
         if let Some(s) = o.mapping.surfaces.iter_mut().find(|s| s.id == id && s.group.is_none()) {
             s.group = layout;
         } else if let Some(m) = o.mapping.masks.iter_mut().find(|m| m.id == id && m.group.is_none()) {
@@ -242,10 +307,38 @@ fn apply(st: &mut State, action: Option<TreeAction>, canvas: (u32, u32)) {
             }
         }
         Some(TreeAction::AddMask(oid, shape, slice)) => super::mapping::add_mask_from_menu(st, oid, shape, slice),
+        Some(TreeAction::ShapedSlice(oid, shape)) => {
+            let (mask, slice) = (st.comp.new_id(), st.comp.new_id());
+            let canvas = (st.comp.width, st.comp.height);
+            if let Some(o) = st.comp.output_mut(oid) {
+                let (w, h) = o.size(canvas);
+                let aspect = w as f32 / h.max(1) as f32;
+                o.mapping.add_mask_shape(mask, shape, aspect);
+                if o.mapping.slice_from_mask(mask, slice, aspect).is_some() {
+                    if let Some(s) = o.mapping.surfaces.iter_mut().find(|s| s.id == slice) {
+                        s.name = format!("{} slice", shape.name());
+                    }
+                    if let Some(m) = o.mapping.masks.iter_mut().find(|m| m.id == mask) {
+                        m.name = format!("{} shape", shape.name());
+                    }
+                    o.mapping.enabled = true;
+                    st.selected_surface = Some(slice);
+                }
+            }
+        }
         Some(TreeAction::DrawnMask(oid, stroke)) => {
             let id = st.comp.new_id();
             if let Some(o) = st.comp.output_mut(oid)
                 && o.mapping.add_mask_stroke(id, &stroke).is_some()
+            {
+                o.mapping.enabled = true;
+                st.selected_surface = Some(id);
+            }
+        }
+        Some(TreeAction::TracedMask(oid, points)) => {
+            let id = st.comp.new_id();
+            if let Some(o) = st.comp.output_mut(oid)
+                && o.mapping.add_mask_points(id, points).is_some()
             {
                 o.mapping.enabled = true;
                 st.selected_surface = Some(id);
@@ -318,7 +411,7 @@ fn apply(st: &mut State, action: Option<TreeAction>, canvas: (u32, u32)) {
 fn canvases(ui: &mut egui::Ui, st: &mut State) {
     let oid = st.mapping_output;
     let key = egui::Id::new(("studio_view", oid));
-    let mut vs: ViewState = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(ViewState { zoom: 1.0, snap: false, ..Default::default() });
+    let mut vs = ViewState::of(ui.ctx(), key);
     let tex = st.output_tex(oid);
     let program = st.texture;
     let canvas = (st.comp.width, st.comp.height);
@@ -327,7 +420,7 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
     let State { comp, selected_surface, layer_textures, output, thumbs, .. } = st;
     let Some(o) = comp.outputs.iter_mut().find(|o| o.id == oid) else { return };
     ui.horizontal_wrapped(|ui| {
-        segmented(ui, &mut vs.view, &[(View::Split, "Output + input".to_string()), (View::Output, "Output".to_string()), (View::Input, "Input".to_string())], |_, _, _| {});
+        segmented(ui, &mut vs.view, &[(View::Split, "Input + Output".to_string()), (View::Output, "Output".to_string()), (View::Input, "Input".to_string())], |_, _, _| {});
         ui.separator();
         if crate::ui::command(ui, label(icon::CORNERS_OUT, "Fit")).on_hover_text("Show the whole output").clicked() {
             vs.zoom = 1.0;
@@ -355,11 +448,11 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
         hint(ui, format!("{:.0}%", vs.zoom * 100.0));
         // Show only the selected slices on the output (and projector) while this is on.
         let mut solo = !o.mapping.solo.is_empty();
-        toggle(ui, &mut solo, label(icon::CROSSHAIR, "Only selected")).on_hover_text("The output shows only the selected slice(s), so you can see which is which on the real object");
+        crate::ui::icon_toggle(ui, &mut solo, icon::CROSSHAIR).on_hover_text("Only selected: the output shows only the selected slice(s), so you can see which is which on the real object");
         let slices: Vec<u64> = many.iter().copied().filter(|id| o.mapping.surfaces.iter().any(|s| s.id == *id)).collect();
         o.mapping.solo = if solo { if slices.is_empty() { o.mapping.solo.clone() } else { slices.clone() } } else { Vec::new() };
         // Saved sets: pick one to select those slices and show only them.
-        ui.menu_button(label(icon::STACK, "Sets"), |ui| {
+        ui.menu_button(icon::STACK, |ui| {
             if o.mapping.solo_sets.is_empty() {
                 crate::ui::empty_note(ui, "Select some slices, then save them as a set to show on their own in one click.");
             }
@@ -390,30 +483,61 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
         });
         let now = ui.input(|i| i.time);
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(STUDIO_SHOWN), now));
-        toggle(ui, &mut vs.snap, label(icon::MAGNET, "Snap")).on_hover_text(format!("A dragged point lands on another slice's point nearby, otherwise on the grid; a dragged or resized slice lands on the grid without bending. Hold {} while dragging to place it freely", crate::menu::command_key()));
+        crate::ui::icon_toggle(ui, &mut vs.rulers, icon::RULER).on_hover_text("Rulers and guides: drag a guide out of a ruler; Snap lands on guides; drag one off the output to remove it");
+        crate::ui::icon_toggle(ui, &mut vs.snap, icon::MAGNET).on_hover_text(format!("Snap: a dragged point lands on another slice's point nearby, otherwise on the grid; a dragged or resized slice lands on the grid without bending. Hold {} while dragging to place it freely", crate::menu::command_key()));
         super::output::grid_toggle(ui, &mut o.grid);
-        toggle(ui, &mut o.mapping.test_pattern, "Slice test pattern").on_hover_text("A test pattern inside every slice instead of its picture (checks each slice's own alignment)");
-        if toggle(ui, &mut vs.drawing, label(icon::PENCIL_SIMPLE, "Draw mask")).on_hover_text("Drag on the canvas to draw a mask by hand (it becomes a smooth outline you can edit)").changed() && vs.drawing {
-            vs.drawing_line = false;
-        }
-        if toggle(ui, &mut vs.drawing_line, label(icon::LINE_SEGMENTS, "Draw line")).on_hover_text("Drag on the canvas to draw a line slice by hand (edges, outlines, LED-like strips)").changed() && vs.drawing_line {
-            vs.drawing = false;
-        }
+        crate::ui::icon_toggle(ui, &mut o.mapping.test_pattern, icon::CHECKERBOARD).on_hover_text("Slice test pattern: a test pattern inside every slice instead of its picture (checks each slice's own alignment)");
         stage_photo_menu(ui, o);
-        if crate::ui::toggle(ui, &mut edit_on_output, "Edit on output (E)").changed() {
+        align_menu(ui, o, *selected_surface);
+        if crate::ui::icon_toggle(ui, &mut edit_on_output, icon::MONITOR_PLAY).on_hover_text("Edit on the output (E): the handles show on the output window itself").changed() {
             output.lock().unwrap().entry(oid).or_default().edit_mapping = edit_on_output;
         }
-        help(ui, &format!("Pinch or {}-scroll to zoom, two-finger scroll or middle-drag to pan · click a point or press Tab, then arrows nudge it (Shift = 10 px) · Snap: points land on the grid or on other slices' points", crate::menu::command_key()));
+        ui.label(RichText::new(icon::INFO).color(crate::theme::weak())).on_hover_text(format!("Pinch or {}-scroll to zoom, two-finger scroll or middle-drag to pan · click a point or press Tab, then arrows nudge it (Shift = 10 px) · Snap: points land on the grid or on other slices' points", crate::menu::command_key()));
     });
     let area = ui.available_rect_before_wrap();
+    // Input on the left, Output on the right, side by side (MadMapper's way); each with a header bar of its own.
     let (out_area, in_area) = match vs.view {
         View::Split => {
-            let split = area.top() + area.height() * 0.62;
-            (Some(egui::Rect::from_min_max(area.min, egui::pos2(area.right(), split - 4.0))), Some(egui::Rect::from_min_max(egui::pos2(area.left(), split + 4.0), area.max)))
+            let split = area.left() + area.width() * 0.38;
+            (Some(egui::Rect::from_min_max(egui::pos2(split + 4.0, area.top()), area.max)), Some(egui::Rect::from_min_max(area.min, egui::pos2(split - 4.0, area.bottom()))))
         }
         View::Output => (Some(area), None),
         View::Input => (None, Some(area)),
     };
+    const HEAD: f32 = 30.0;
+    let head = |r: egui::Rect| (egui::Rect::from_min_size(r.min, egui::vec2(r.width(), HEAD)), egui::Rect::from_min_max(egui::pos2(r.left(), r.top() + HEAD + 2.0), r.max));
+    let (out_head, out_area) = (out_area.map(|r| head(r).0), out_area.map(|r| head(r).1));
+    let (in_head, in_area) = (in_area.map(|r| head(r).0), in_area.map(|r| head(r).1));
+    if let Some(h) = out_head {
+        let mut hu = ui.new_child(UiBuilder::new().max_rect(h).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        hu.painter().rect_filled(h, 4.0, hu.visuals().faint_bg_color);
+        hu.add_space(8.0);
+        hu.label(RichText::new("Output").strong());
+        hu.add_space(6.0);
+        // The canvas tools: select (and move), draw a mask, draw a line slice.
+        let mut select = !(vs.drawing || vs.drawing_line);
+        if crate::ui::icon_toggle(&mut hu, &mut select, icon::CURSOR).on_hover_text("Select and move (click a slice, mask or point; drag to move)").clicked() {
+            vs.drawing = false;
+            vs.drawing_line = false;
+        }
+        if crate::ui::icon_toggle(&mut hu, &mut vs.drawing, icon::PEN_NIB).on_hover_text("Draw a mask: click point by point (click the first point, double-click or Enter closes it; Escape cancels), or drag to draw freehand").changed() && vs.drawing {
+            vs.drawing_line = false;
+        }
+        if crate::ui::icon_toggle(&mut hu, &mut vs.drawing_line, icon::LINE_SEGMENTS).on_hover_text("Draw a line slice: drag on the canvas (edges, outlines, LED-like strips)").changed() && vs.drawing_line {
+            vs.drawing = false;
+        }
+        if vs.drawing || vs.drawing_line {
+            hu.label(RichText::new(if vs.drawing { "Drawing a mask: click points · Shift = straight · Delete = undo a point · Enter or the first point closes · Esc cancels" } else { "Drawing a line: drag" }).color(MASK_COLOR).small());
+        }
+    }
+    if let Some(h) = in_head {
+        let mut hu = ui.new_child(UiBuilder::new().max_rect(h).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        hu.painter().rect_filled(h, 4.0, hu.visuals().faint_bg_color);
+        hu.add_space(8.0);
+        hu.label(RichText::new("Input").strong());
+        hu.add_space(6.0);
+        crate::ui::hint(&mut hu, "the part of the picture the picked slice takes");
+    }
     if let Some(area) = out_area {
         let (ow, oh) = o.size(canvas);
         let aspect = ow as f32 / oh.max(1) as f32;
@@ -458,11 +582,8 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
             paint_texture(&p, t, frame);
         }
         // The stage photo over the output, to line slices up with the real stage (editor only).
-        if !o.stage_photo.is_empty()
-            && let Some(t) = thumbs.get_sized(&o.stage_photo, 2048)
-        {
-            p.image(t, frame, FULL_UV, crate::theme::over_picture((o.stage_photo_opacity.clamp(0.0, 1.0) * 255.0) as u8));
-        }
+        let photo = if o.stage_photo.is_empty() { None } else { thumbs.get_sized(&o.stage_photo, 2048) };
+        super::stage_photo::paint(&p, frame, o, photo);
         if vs.snap {
             for k in 1..16 {
                 let f = k as f32 / 16.0;
@@ -472,6 +593,61 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
             }
         }
         p.rect_stroke(frame, 0.0, Stroke::new(1.0, crate::theme::line()), StrokeKind::Outside);
+        // Tracing a mask point by point (owner, 2026-12-05: "draw a mask myself and not have to manipulate a square
+        // 1000 times"): each click a corner, the first point (or a double-click, or Enter) closes it.
+        if vs.drawing {
+            let pen_id = key.with("pen");
+            let mut pen: Vec<[f32; 2]> = ui.ctx().data(|d| d.get_temp(pen_id)).unwrap_or_default();
+            let to_out = |p: egui::Pos2| [(p.x - frame.left()) / frame.width(), (p.y - frame.top()) / frame.height()];
+            let to_scr = |q: [f32; 2]| egui::pos2(frame.left() + q[0] * frame.width(), frame.top() + q[1] * frame.height());
+            let mut close = false;
+            // Shift: the next point straight across, up or at 45° from the last one (Illustrator's way).
+            let shift = ui.input(|i| i.modifiers.shift);
+            let aim = |pen: &[[f32; 2]], p: egui::Pos2| match (shift, pen.last()) {
+                (true, Some(last)) => straight_from(to_scr(*last), p),
+                _ => p,
+            };
+            if bg.clicked_by(egui::PointerButton::Primary)
+                && let Some(p) = bg.interact_pointer_pos()
+            {
+                if pen.len() >= 3 && to_scr(pen[0]).distance(p) < 10.0 {
+                    close = true;
+                } else {
+                    let q = to_out(aim(&pen, p));
+                    pen.push(q);
+                }
+            }
+            // Delete / Backspace / Cmd+Z: take back the last point (owner, 2026-12-05).
+            let undo_point = !pen.is_empty()
+                && ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) | i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace) | i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
+                });
+            if undo_point {
+                pen.pop();
+            }
+            let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if (bg.double_clicked() || enter) && pen.len() >= 3 {
+                close = true;
+            }
+            if escape {
+                pen.clear();
+            }
+            if !pen.is_empty() {
+                let mut pts: Vec<egui::Pos2> = pen.iter().map(|q| to_scr(*q)).collect();
+                if let Some(h) = bg.hover_pos() {
+                    pts.push(aim(&pen, h));
+                }
+                p.add(egui::Shape::line(pts, Stroke::new(2.0, MASK_COLOR)));
+                for (i, q) in pen.iter().enumerate() {
+                    p.circle_filled(to_scr(*q), if i == 0 && pen.len() >= 3 { 6.0 } else { 4.0 }, MASK_COLOR);
+                }
+            }
+            if close {
+                action = Some(TreeAction::TracedMask(o.id, std::mem::take(&mut pen)));
+                vs.drawing = false;
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(pen_id, pen));
+        }
         if vs.drawing || vs.drawing_line {
             let to_out = |p: egui::Pos2| [(p.x - frame.left()) / frame.width(), (p.y - frame.top()) / frame.height()];
             let mut stroke: Vec<[f32; 2]> = ui.ctx().data(|d| d.get_temp(stroke_id)).unwrap_or_default();
@@ -487,7 +663,9 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
                 let pts: Vec<egui::Pos2> = stroke.iter().map(|q| egui::pos2(frame.left() + q[0] * frame.width(), frame.top() + q[1] * frame.height())).collect();
                 p.add(egui::Shape::line(pts, Stroke::new(2.0, if vs.drawing_line { accent() } else { MASK_COLOR })));
             }
-            if bg.drag_stopped_by(egui::PointerButton::Primary) {
+            // (A drag while a traced mask is under way doesn't end it as a freehand one.)
+            let tracing = ui.ctx().data(|d| d.get_temp::<Vec<[f32; 2]>>(key.with("pen"))).is_some_and(|p| !p.is_empty());
+            if bg.drag_stopped_by(egui::PointerButton::Primary) && !(vs.drawing && tracing) {
                 let stroke = std::mem::take(&mut stroke);
                 action = Some(if vs.drawing_line { TreeAction::DrawnLine(o.id, stroke) } else { TreeAction::DrawnMask(o.id, stroke) });
                 vs.drawing = false;
@@ -498,6 +676,11 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
         }
+        // Rulers and guides first: the slices' handles (drawn after) win where they overlap.
+        if vs.rulers {
+            let size = o.size(canvas);
+            super::guides::rulers_and_guides(&mut child, key, area, frame, o, size);
+        }
         let touched = mapping_handles(&mut child, frame, &mut o.mapping, selected_surface, true);
         // Snap: what's dragged follows the mouse exactly and only where it is shown is snapped
         // (`mapping_points::snap_step`). Cmd held = free, for a placement between the grid lines (Alt is taken:
@@ -507,8 +690,10 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
         // (Several slices dragged together aren't snapped: only the first would land on the grid and the set
         // would come apart by a hair.)
         let alone = super::mapping_points::selected_slices(ui.ctx(), *selected_surface).len() <= 1;
-        super::mapping_points::snap_drag(ui.ctx(), snap_id, &mut o.mapping, (*selected_surface).filter(|_| vs.snap && dragging && alone), [8.0 / frame.width(), 8.0 / frame.height()], 64.0, free);
+        super::mapping_points::snap_drag(ui.ctx(), snap_id, &mut o.mapping, (*selected_surface).filter(|_| vs.snap && dragging && alone), [8.0 / frame.width(), 8.0 / frame.height()], 64.0, free, &o.guides.clone());
         let _ = touched;
+        // The stage photo's frame, when it's picked in the tree (after the slices: its handles win then).
+        super::stage_photo::handles(&mut child, key, frame, o, photo);
         // Right-click: what can be done here. The slice under the pointer becomes the selected one.
         let menu_key = key.with("menu_at");
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("studio_canvas_rect"), frame));
@@ -538,12 +723,35 @@ fn canvases(ui: &mut egui::Ui, st: &mut State) {
         input_view(ui, area, o, *selected_surface, program, layer_textures, canvas);
     }
     ui.ctx().data_mut(|d| d.insert_temp(key, vs));
-    apply_action(st, action);
+    apply_action(ui.ctx(), st, action);
+}
+
+/// Align: line the selected slices and masks up (one alone: with the output), or space three or more evenly.
+fn align_menu(ui: &mut egui::Ui, o: &mut phosphor_engine::OutputConfig, selected: Option<u64>) {
+    use phosphor_engine::mapping::Align;
+    let ids = super::mapping_points::selected_slices(ui.ctx(), selected);
+    ui.add_enabled_ui(!ids.is_empty(), |ui| {
+        ui.menu_button(icon::ALIGN_CENTER_HORIZONTAL, |ui| {
+            hint(ui, if ids.len() == 1 { "One selected: lines up with the output" } else { "Lines them up with each other (Shift-click to select several)" });
+            for (k, a) in Align::ALL.into_iter().enumerate() {
+                if k == 3 || k == 6 {
+                    ui.separator();
+                }
+                let few = matches!(a, Align::DistributeX | Align::DistributeY) && ids.len() < 3;
+                if ui.add_enabled_ui(!few, |ui| crate::ui::command(ui, a.name())).inner.on_disabled_hover_text("Select three or more").clicked() {
+                    o.mapping.align(&ids, a);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Line up or space out the selected slices and masks (locked ones stay)");
+    });
 }
 
 /// "Stage photo": pick a photo of the stage taken from the projector, how strongly it shows, or remove it.
 fn stage_photo_menu(ui: &mut egui::Ui, o: &mut phosphor_engine::OutputConfig) {
-    let text = if o.stage_photo.is_empty() { label(icon::IMAGE, "Stage photo…") } else { label(icon::IMAGE, "Stage photo") };
+    let text = icon::IMAGE.to_string();
     crate::ui::field_menu(ui, text, |ui| {
         ui.set_min_width(260.0);
         help(ui, "A photo of the stage taken from where the projector stands: line the slices up with it. Only shows here, never on the output.");
@@ -789,7 +997,6 @@ fn input_view(
     if let Some(t) = tex {
         paint_texture(&p, t, frame);
     }
-    p.text(area.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP, "Input: the picture slices take their part from", egui::FontId::proportional(11.0), crate::theme::ON_PICTURE.gamma_multiply(0.65));
     let to_screen = |x: f32, y: f32| egui::pos2(frame.left() + x * frame.width(), frame.top() + y * frame.height());
     for s in o.mapping.surfaces.iter_mut().filter(|s| s.layer == sel_source) {
         let is_sel = Some(s.id) == selected;
@@ -863,6 +1070,8 @@ pub(crate) fn properties(ui: &mut egui::Ui, st: &mut State) {
     let oid = st.mapping_output;
     let clipboard_len = st.fx_clipboard.len();
     let mut fx_action = None;
+    let mut shape_act = None;
+    let mut combine: Option<(Vec<u64>, u64, phosphor_engine::mapping::Combine)> = None;
     let State {
         comp,
         selected_surface,
@@ -880,6 +1089,24 @@ pub(crate) fn properties(ui: &mut egui::Ui, st: &mut State) {
         ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(80.0);
         let many = super::mapping_points::selected_slices(ui.ctx(), *selected_surface);
         if many.len() > 1 {
+            // Two or more masks picked: combine them into one shape (MadMapper's join / subtract / intersect).
+            let masks: Vec<u64> = many.iter().copied().filter(|id| o.mapping.masks.iter().any(|m| m.id == *id)).collect();
+            if masks.len() >= 2 {
+                crate::ui::heading(ui, format!("{} Combine {} masks", icon::UNITE, masks.len()));
+                crate::ui::toolbar(ui, |ui| {
+                    use phosphor_engine::mapping::Combine;
+                    for (glyph, how, tip) in [
+                        (icon::UNITE, Combine::Join, "Join: one mask covering everything they cover"),
+                        (icon::SUBTRACT, Combine::Subtract, "Subtract: the last-picked mask, less the others"),
+                        (icon::INTERSECT, Combine::Intersect, "Intersect: only where they all overlap"),
+                    ] {
+                        if crate::ui::small_command(ui, label(glyph, how.name())).on_hover_text(tip).clicked() {
+                            combine = Some((masks.clone(), selected_surface.unwrap_or(masks[0]), how));
+                        }
+                    }
+                });
+                ui.separator();
+            }
             super::mapping_points::group_settings(ui, &mut o.mapping, &many);
         } else if let Some(s) = o.mapping.surfaces.iter_mut().find(|s| Some(s.id) == *selected_surface) {
             ui.horizontal(|ui| {
@@ -887,24 +1114,42 @@ pub(crate) fn properties(ui: &mut egui::Ui, st: &mut State) {
                 toggle_mapped(ui, &mut s.enabled, "ON", ControlTarget::SliceEnabled(s.id));
                 crate::ui::text_field(ui, &mut s.name, "", Some(f32::INFINITY));
             });
-            if crate::ui::small_command(ui, label(icon::CORNERS_OUT, "Corners to the full output")).clicked() {
-                s.corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-                if s.mesh.is_some() {
-                    let (c, r) = s.mesh.as_ref().map_or((3, 3), |m| (m.cols, m.rows));
-                    s.mesh = Some(phosphor_engine::mapping::Mesh::from_corners(&s.corners, c, r));
+            // What the picked slice is, in folding sections (MadMapper's way): its shape, its picture and look, effects.
+            let sid = s.id;
+            crate::ui::section(ui, "studio_sec_shape", format!("{} Shape", icon::BOUNDING_BOX), true, |ui| {
+                let Some(s) = o.mapping.surfaces.iter_mut().find(|s| s.id == sid) else { return };
+                crate::ui::toolbar(ui, |ui| {
+                    if crate::ui::small_command(ui, label(icon::CORNERS_OUT, "Fill the output")).on_hover_text("Its corners to the output's corners").clicked() {
+                        s.corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                        if s.mesh.is_some() {
+                            let (c, r) = s.mesh.as_ref().map_or((3, 3), |m| (m.cols, m.rows));
+                            s.mesh = Some(phosphor_engine::mapping::Mesh::from_corners(&s.corners, c, r));
+                        }
+                    }
+                    if s.line.is_none() && s.model.is_none() && crate::ui::small_command(ui, label(icon::FRAME_CORNERS, "Picture's shape")).on_hover_text("A straight rectangle with the picture's own proportions (no stretching), as tall as the slice is now").clicked() {
+                        s.match_picture_shape(canvas, size);
+                    }
+                    help(ui, "Click a point on the canvas (or press Tab) to place it by number.");
+                });
+                shape_act = super::shape_tools::shape_section(ui, &mut o.mapping, sid, size, false);
+                if let Some(s) = o.mapping.surfaces.iter_mut().find(|s| s.id == sid) {
+                    super::mapping_points::point_fields(ui, s, size);
                 }
-            }
-            if s.line.is_none() && s.model.is_none() && crate::ui::small_command(ui, label(icon::FRAME_CORNERS, "Match the picture's shape")).on_hover_text("A straight rectangle with the picture's own proportions (no stretching), as tall as the slice is now").clicked() {
-                s.match_picture_shape(canvas, size);
-            }
-            super::mapping_points::point_fields(ui, s, size);
-            ui.separator();
-            surface_settings(ui, s, layers, groups, &others);
-            ui.separator();
-            // Surface FX: effects on this slice alone (same editor as a layer's).
-            if let Some(a) = super::effects::effects_editor(ui, &mut s.effects, clipboard_len) {
-                fx_action = Some((s.id, a));
-            }
+            });
+            crate::ui::section(ui, "studio_sec_look", format!("{} Picture and look", icon::IMAGE), true, |ui| {
+                if let Some(s) = o.mapping.surfaces.iter_mut().find(|s| s.id == sid) {
+                    surface_settings(ui, s, layers, groups, &others);
+                }
+            });
+            let fx_n = o.mapping.surfaces.iter().find(|s| s.id == sid).map_or(0, |s| s.effects.len());
+            crate::ui::section(ui, "studio_sec_fx", format!("{} Effects on this slice ({fx_n})", icon::MAGIC_WAND), fx_n > 0, |ui| {
+                // Surface FX: effects on this slice alone (same editor as a layer's).
+                if let Some(s) = o.mapping.surfaces.iter_mut().find(|s| s.id == sid)
+                    && let Some(a) = super::effects::effects_editor(ui, &mut s.effects, clipboard_len)
+                {
+                    fx_action = Some((sid, a));
+                }
+            });
         } else if let Some(m) = o.mapping.masks.iter_mut().find(|m| Some(m.id) == *selected_surface) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icon::SELECTION).color(MASK_COLOR));
@@ -913,28 +1158,90 @@ pub(crate) fn properties(ui: &mut egui::Ui, st: &mut State) {
                 help(ui, &format!("{} points · drag them on the canvas; the + between two points adds one; right-click a point to remove it, make it a sharp corner or give it bezier handles", m.points.len()));
                 crate::ui::text_field(ui, &mut m.name, "", Some(f32::INFINITY));
             });
-            mask_settings(ui, m);
             let mid = m.id;
-            super::mapping::mask_attach_row(ui, &mut o.mapping, mid);
+            crate::ui::section(ui, "studio_sec_mask", format!("{} Mask", icon::SELECTION), true, |ui| {
+                if let Some(m) = o.mapping.masks.iter_mut().find(|m| m.id == mid) {
+                    mask_settings(ui, m);
+                }
+                super::mapping::mask_attach_row(ui, &mut o.mapping, mid);
+            });
+            crate::ui::section(ui, "studio_sec_mshape", format!("{} Shape", icon::BOUNDING_BOX), true, |ui| {
+                shape_act = super::shape_tools::shape_section(ui, &mut o.mapping, mid, size, true);
+            });
         } else {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::PROJECTOR_SCREEN).color(accent()));
-                help(ui, &format!("{} slices, {} masks. Select one on the left or click it on the canvas.", o.mapping.surfaces.len(), o.mapping.masks.len()));
+            // Nothing picked: a line saying so, and the output's own settings folded away (they took the room the
+            // list needs; owner, 2026-12-05).
+            hint(ui, &format!("Pick a slice or mask in the list or on the canvas · {} slices, {} masks", o.mapping.surfaces.len(), o.mapping.masks.len()));
+            crate::ui::section(ui, "studio_sec_output", format!("{} Output settings", icon::PROJECTOR_SCREEN), false, |ui| {
                 crate::ui::text_field(ui, &mut o.name, "", Some(f32::INFINITY));
+                super::program_picker(ui, o, &comps);
+                crate::ui::field(ui, "Size", |ui| {
+                    guarded!(ui, o.width, egui::DragValue::new(&mut o.width).range(0..=8192).suffix(" w"));
+                    guarded!(ui, o.height, egui::DragValue::new(&mut o.height).range(0..=8192).suffix(" h"));
+                    hint(ui, "0 = canvas size");
+                });
+                color_grade_editor(ui, o.id, &mut o.color);
+                #[cfg(not(target_arch = "wasm32"))]
+                super::projector::projector_settings(ui, o, projectors);
             });
-            super::mapping::mapping_switch(ui, &mut o.mapping.enabled);
-            super::program_picker(ui, o, &comps);
-            crate::ui::field(ui, "Size", |ui| {
-                guarded!(ui, o.width, egui::DragValue::new(&mut o.width).range(0..=8192).suffix(" w"));
-                guarded!(ui, o.height, egui::DragValue::new(&mut o.height).range(0..=8192).suffix(" h"));
-                hint(ui, "0 = canvas size");
-            });
-            color_grade_editor(ui, o.id, &mut o.color);
-            #[cfg(not(target_arch = "wasm32"))]
-            super::projector::projector_settings(ui, o, projectors);
         }
     });
+    if let Some((ids, first, how)) = combine {
+        let canvas = (st.comp.width, st.comp.height);
+        let mut fresh: Vec<u64> = (0..16).map(|_| st.comp.new_id()).collect();
+        if let Some(o) = st.comp.outputs.iter_mut().find(|o| o.id == oid) {
+            let (w, h) = o.size(canvas);
+            let made = o.mapping.combine_masks(&ids, first, how, w as f32 / h.max(1) as f32, || fresh.pop().unwrap_or(u64::MAX - 1));
+            if let Some(id) = made.first() {
+                super::mapping_points::select_slices(ui.ctx(), &mut st.selected_surface, made.clone());
+                st.selected_surface = Some(*id);
+            } else {
+                st.notice = Some(crate::ui::notice::problem("Those masks don't make a shape together (Intersect: do they overlap?)"));
+            }
+        }
+    }
+    if let Some(a) = shape_act {
+        use super::shape_tools::ShapeAct;
+        let new = st.comp.new_id();
+        if let Some(o) = st.comp.outputs.iter_mut().find(|o| o.id == oid) {
+            let made = match a {
+                ShapeAct::SliceFromMask(m) => {
+                    let (w, h) = o.size((st.comp.width, st.comp.height));
+                    o.mapping.slice_from_mask(m, new, w as f32 / h.max(1) as f32)
+                }
+                ShapeAct::MaskFromSlice(s) => o.mapping.mask_from_slice(s, new),
+            };
+            if made.is_some() {
+                st.selected_surface = made;
+            }
+        }
+    }
     if let Some((sid, a)) = fx_action {
         super::effects::apply_fx_action(st, sid, a);
+    }
+}
+
+/// `p` moved onto the nearest straight line from `from`: across, up and down, or at 45°.
+fn straight_from(from: egui::Pos2, p: egui::Pos2) -> egui::Pos2 {
+    let d = p - from;
+    let angle = d.y.atan2(d.x);
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (angle / step).round() * step;
+    let dir = egui::vec2(snapped.cos(), snapped.sin());
+    from + dir * d.dot(dir).max(0.0)
+}
+
+#[cfg(test)]
+mod drawing_tests {
+    use eframe::egui;
+    #[test]
+    fn shift_keeps_the_next_point_straight() {
+        let from = egui::pos2(0.0, 0.0);
+        let p = super::straight_from(from, egui::pos2(100.0, 7.0));
+        assert!(p.y.abs() < 1e-3 && (p.x - 100.0).abs() < 1.0, "across: {p:?}");
+        let p = super::straight_from(from, egui::pos2(48.0, 52.0));
+        assert!((p.x - p.y).abs() < 1e-3, "45°: {p:?}");
+        let p = super::straight_from(from, egui::pos2(-3.0, -80.0));
+        assert!(p.x.abs() < 1e-3 && p.y < -79.0, "up: {p:?}");
     }
 }
