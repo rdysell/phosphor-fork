@@ -35,6 +35,14 @@ impl Composition {
             },
             _ => true,
         });
+        // A laser's look per column moves with its column too.
+        for p in &mut self.lasers.projectors {
+            for c in cols.iter().rev() {
+                if *c < p.clips.len() {
+                    p.clips.remove(*c);
+                }
+            }
+        }
         // A column's crossfader side moves with it (and goes with it).
         self.column_cross_groups = std::mem::take(&mut self.column_cross_groups).into_iter().filter_map(|(c, side)| Some((moved(c)?, side))).collect();
         self.clip_columns -= cols.len();

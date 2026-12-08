@@ -45,6 +45,7 @@ impl Envelope {
 
 /// A tempo put in the range dance music is felt in (78 to 156 BPM) by halving or doubling: kicks heard on the
 /// off-beats too read as twice the tempo, and the clock jumped between the two (owner, 2026-12-06: "jumping all over").
+#[cfg_attr(not(test), allow(dead_code))] // (The fork's detector reads above 156 BPM; upstream's test keeps it.)
 pub fn dance_range(bpm: f32) -> f32 {
     let mut b = bpm;
     if !(b.is_finite() && b > 0.0) {
@@ -221,14 +222,14 @@ impl BeatTracker {
         if self.beat_times.len() < 5 {
             return;
         }
-        let base = match self.pulse_period() {
+        let pulse = self.pulse_period();
+        let base = match pulse {
             Some(p) => p,
             None => {
-                // Not enough rhythm heard yet: the typical gap between neighbouring beats, in the range dance music
-                // is felt in (a bass note between the kicks would read as twice the tempo).
+                // Not enough rhythm heard yet: the typical gap between neighbouring beats.
                 let mut gaps: Vec<f32> = self.beat_times.iter().zip(self.beat_times.iter().skip(1)).map(|(a, b)| (b - a) as f32).collect();
                 gaps.sort_by(|a, b| a.total_cmp(b));
-                60.0 / dance_range(60.0 / gaps[gaps.len() / 2].max(0.01))
+                gaps[gaps.len() / 2]
             }
         };
         let times: Vec<f64> = self.beat_times.iter().copied().collect();
@@ -251,6 +252,11 @@ impl BeatTracker {
             on_grid += agreed as usize;
         }
         self.confidence = on_grid as f32 / with_room.max(1) as f32;
+        if pulse.is_none() {
+            // A first guess (a bass note between the kicks can read as twice the tempo): shown, but too unsure for
+            // the clock to lock on; once locked it keeps that octave, so it waits for the pulse.
+            self.confidence = self.confidence.min(0.5);
+        }
         if beats.is_empty() {
             return;
         }

@@ -251,7 +251,6 @@ pub(crate) fn transport_bar(ui: &mut egui::Ui, st: &mut State) {
         } else {
             ui.allocate_space(jump_size);
         }
-        help(ui, &format!("Click a clip to inspect it · use the column's Play button (or keys 1–{CLIP_PAGE_SIZE} for this bank) to start and stop it · drop files onto a cell to fill the row"));
     });
 }
 
