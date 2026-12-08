@@ -8,6 +8,7 @@ impl PhosphorApp {
         let wall = ctx.input(|i| i.time);
         // Rendering offline, the show runs on the render's clock (a frame at a time, never ahead of real time).
         let now = self.state.offline.as_ref().map_or(wall, |o| o.now());
+        let audio = self.state.sample_audio();
 
         if !self.lock.active {
             self.handle_dropped_files(&ctx);
@@ -265,17 +266,27 @@ impl PhosphorApp {
         }
         {
             let st = &mut self.state;
-            st.clock.follow_midi_clock(now, &st.control.midi_clock);
+            let midi_following = st.clock.follow_midi && st.control.midi_clock.active(now);
+            #[cfg(not(target_arch = "wasm32"))]
+            let link_following = st.link.is_some();
+            #[cfg(target_arch = "wasm32")]
+            let link_following = false;
+            if !link_following {
+                st.clock.follow_midi_clock(now, &st.control.midi_clock);
+                if !midi_following && audio.beat {
+                    st.clock.on_audio_beat(now - audio.beat_age as f64, audio.bpm, audio.confidence, audio.beat_strength);
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(link) = &mut st.link {
                 link.sync(&mut st.clock, now);
             }
             st.comp.bpm = st.clock.bpm;
-            let beat = st.clock.tick(now);
+            let (beat, bar) = st.clock.tick(now);
             let fire_now = match st.comp.launch.timing {
                 phosphor_engine::LaunchTiming::Now => true,
                 phosphor_engine::LaunchTiming::Beat => beat,
-                phosphor_engine::LaunchTiming::Bar => beat && st.clock.beat_in_bar(now) == 0,
+                phosphor_engine::LaunchTiming::Bar => bar,
             };
             if fire_now {
                 for t in std::mem::take(&mut st.pending_triggers) {
@@ -379,6 +390,11 @@ impl PhosphorApp {
         self.detached_windows(&ctx);
         self.panel_browser(&ctx);
         crate::explorer::fx_browser_window(&ctx, &mut self.state);
+        // (The preview itself is drawn by its panel, Column Preview.)
+        if self.lock.active {
+            self.state.column_preview = None;
+        }
+        crate::explorer::shader_categories::window(&ctx, &mut self.state.explorer.shader_categories);
         if !self.lock.active
             && let Some(cmd) = crate::explorer::palette(&ctx, &mut self.state)
         {
@@ -386,7 +402,15 @@ impl PhosphorApp {
         }
         self.lock_window(&ctx);
         if let Some(tab) = self.state.open_tab.take() {
-            self.show_tab_anywhere(tab);
+            if tab == Tab::ColumnPreview {
+                self.show_column_preview();
+            } else {
+                self.show_tab_anywhere(tab);
+            }
+        }
+        // (Its panel closed, or an area without it: the preview stops, so nothing plays unseen.)
+        if self.state.column_preview.is_some() && self.dock.find_tab(&Tab::ColumnPreview).is_none() && !self.detached.contains(&Tab::ColumnPreview) {
+            self.state.column_preview = None;
         }
         if let Some(page) = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::new(panels::OPEN_MY_PANEL))) {
             self.open_my_panel(page);

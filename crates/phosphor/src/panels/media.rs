@@ -96,6 +96,8 @@ pub struct MediaView {
     pub plays_on: PlaysOn,
     /// The tile last clicked (its file's path): framed, not playing.
     pub picked: Option<String>,
+    /// Where Delete moves media files (None: Phosphor's Archive/Media). Kept between runs.
+    pub archive: Option<String>,
     pub follow_open: bool,
     pub follow_text: String,
     #[cfg(not(target_arch = "wasm32"))]
@@ -130,6 +132,7 @@ impl Default for MediaView {
             only: MediaFilter::All,
             plays_on: PlaysOn::Selected,
             picked: None,
+            archive: None,
             follow_open: false,
             follow_text: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -241,6 +244,11 @@ pub(crate) enum MediaAct {
     Toggle(usize, String),
     Rename(usize, String),
     Remove(usize),
+    /// Move the file at this path to the media archive folder and take it out of Media (asked first only when a
+    /// layer or a clip uses it).
+    DeleteFile(String),
+    /// Pick the folder deleted media files go to.
+    ChooseArchive,
     FillFolder(Vec<usize>),
     /// Everything the bin shows now (search, filter, sort) → a new layer of clips.
     ShownToLayer(Vec<usize>),
@@ -426,7 +434,7 @@ fn media_classic(ui: &mut egui::Ui, st: &mut State) {
             playing.entry(p.clone()).or_default().push(l.name.clone());
         }
     }
-    let targets = MediaTargets { layers: &layers, playing: &playing, picked: st.media_view.picked.as_deref() };
+    let targets = MediaTargets { layers: &layers, playing: &playing, picked: st.media_view.picked.as_deref(), archive: st.media_view.archive.as_deref() };
     let State { comp, thumbs, .. } = st;
     crate::ui::column_scroll(ui).auto_shrink(false).show(ui, |ui| {
         if comp.media_bin.is_empty() {
@@ -514,9 +522,18 @@ pub(crate) fn confirm_removes(ctx: &egui::Context, st: &mut State, acts: Vec<Med
             MediaAct::Unwatch(folder) => Some((format!("Stop watching \"{}\"?", short(folder)), "Its files leave the media bin. The folder and everything in it stay on disk.".to_string(), "Stop watching")),
             MediaAct::RemoveCollectionFolder(name, folder) => Some((format!("Take \"{}\" out of \"{name}\"?", short(folder)), "Its files leave this collection. They stay in the media bin and on disk.".to_string(), "Take it out")),
             MediaAct::DeleteCollection(name) => Some((format!("Delete the collection \"{name}\"?"), "Its files stay in the media bin and on disk.".to_string(), "Delete")),
+            // (Asked only when something uses it: it goes to the archive, so a file nothing uses goes at once.)
+            MediaAct::DeleteFile(path) if file_uses(&st.comp, path) != (0, 0) => {
+                Some((format!("Delete \"{}\"?", short(path)), delete_file_body(&st.comp, path, st.media_view.archive.as_deref()), "Delete"))
+            }
             _ => None,
         };
         match ask {
+            // (Always asked when in use, even with the remove questions switched off: it takes the picture off the show.)
+            Some((title, body, yes)) if matches!(act, MediaAct::DeleteFile(_)) => {
+                crate::ui::ask_confirm_always(ctx, "media_remove", &title, &body, yes);
+                st.media_view.removing = Some(act);
+            }
             Some((title, body, yes)) => {
                 crate::ui::ask_confirm(ctx, "media_remove", &title, &body, yes);
                 st.media_view.removing = Some(act);
@@ -528,6 +545,108 @@ pub(crate) fn confirm_removes(ctx: &egui::Context, st: &mut State, acts: Vec<Med
         out.extend(st.media_view.removing.take());
     }
     out
+}
+
+/// What Delete says before it moves a file that's in use: where it goes, and which clips and layers lose their picture.
+fn delete_file_body(comp: &phosphor_engine::Composition, path: &str, archive: Option<&str>) -> String {
+    let (clips, layers) = file_uses(comp, path);
+    let to = archive_name(archive);
+    let mut body = format!("The file moves to {to} (move it back from there to have it again).");
+    match (clips, layers) {
+        (0, 0) => {}
+        (c, 0) => body.push_str(&format!(" {c} clip{} use{} it and will show it as missing.", if c == 1 { "" } else { "s" }, if c == 1 { "s" } else { "" })),
+        (0, l) => body.push_str(&format!(" {l} layer{} playing it now will go dark.", if l == 1 { "" } else { "s" })),
+        (c, l) => body.push_str(&format!(" {c} clip{} use it (they'll show it as missing) and {l} layer{} playing it now will go dark.", if c == 1 { "" } else { "s" }, if l == 1 { "" } else { "s" })),
+    }
+    body
+}
+
+/// How many clips hold this file, and how many layers play it now.
+pub(crate) fn file_uses(comp: &phosphor_engine::Composition, path: &str) -> (usize, usize) {
+    use phosphor_engine::SourceSpec;
+    let is = |s: &SourceSpec| matches!(s, SourceSpec::Movie { path: Some(p), .. } | SourceSpec::Image { path: Some(p), .. } if p == path);
+    let clips = comp.layers.iter().flat_map(|l| l.clips.iter()).filter(|k| is(&k.source)).count();
+    let layers = comp.layers.iter().filter(|l| is(&l.source)).count();
+    (clips, layers)
+}
+
+/// The archive folder's name for a person: "Archive (in VJ/vj-library)".
+fn archive_name(archive: Option<&str>) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = crate::archive::media_dir(archive) {
+        let name = |p: &std::path::Path| p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        return match dir.parent().map(name).filter(|n| !n.is_empty()) {
+            Some(parent) => format!("\"{}\" (in {parent})", name(&dir)),
+            None => format!("\"{}\"", name(&dir)),
+        };
+    }
+    let _ = archive;
+    "the archive".into()
+}
+
+/// Moves a media file to the archive and takes it out of the bin; layers playing it go dark.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn delete_file(st: &mut State, path: &str) {
+    let name = st.comp.media_bin.iter().find(|m| m.path == path).map_or_else(|| path.to_string(), |m| m.name.clone());
+    let Some(dir) = crate::archive::media_dir(st.media_view.archive.as_deref()) else { return };
+    if let Some(problem) = crate::archive::watched_problem(&dir, &st.folders.folders) {
+        st.notice = Some(crate::ui::notice::problem(problem));
+        return;
+    }
+    let moved = match archive_file(&mut st.comp, path, &dir) {
+        Err(e) => {
+            st.notice = Some(crate::ui::notice::problem(format!("Couldn't move {name} to the archive: {e}")));
+            return;
+        }
+        Ok(to) => to,
+    };
+    log::info!(target: "phosphor::action", "file archived: {name} to {}", moved.as_ref().map_or_else(|| "(it was gone already)".into(), |p| p.display().to_string()));
+    st.thumbs.forget(path);
+    if st.media_view.picked.as_deref() == Some(path) {
+        st.media_view.picked = None;
+    }
+    st.notice = Some(match moved {
+        Some(_) => format!("{name} moved to {}", archive_name(st.media_view.archive.as_deref())),
+        None => format!("{name} wasn't on disk any more (a drive unplugged?): taken out of Media"),
+    });
+}
+
+/// Layers playing the file go dark first (they let go of it), then the file moves into `archive` and leaves the bin.
+/// A file already gone from disk just leaves the bin (Ok(None)). On an error (no permission, the archive folder can't
+/// be made) it stays in the bin.
+#[cfg(not(target_arch = "wasm32"))]
+fn archive_file(comp: &mut phosphor_engine::Composition, path: &str, archive: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    let file = std::path::Path::new(path);
+    // (Into its own folder it would only be renamed, and stay where it was.)
+    if file.parent() == Some(archive) {
+        return Err(std::io::Error::other("it's in the archive folder already"));
+    }
+    let is = |s: &phosphor_engine::SourceSpec| matches!(s, phosphor_engine::SourceSpec::Movie { path: Some(p), .. } | phosphor_engine::SourceSpec::Image { path: Some(p), .. } if p == path);
+    for l in &mut comp.layers {
+        if is(&l.source) {
+            l.replace_source(phosphor_engine::SourceSpec::None);
+        }
+    }
+    comp.drop_voices_showing(is);
+    let to = if file.exists() { Some(crate::archive::move_into(file, archive)?) } else { None };
+    comp.media_bin.retain(|m| m.path != path);
+    Ok(to)
+}
+
+/// Backspace or Delete pressed (and taken) while nobody types: Delete for the tile or shader under the pointer.
+/// (Only a fresh press: a held key's repeats are taken but do nothing, or holding it would empty tile after tile
+/// as each next one slides under the pointer.)
+pub(crate) fn delete_key(ui: &egui::Ui) -> bool {
+    if ui.ctx().egui_wants_keyboard_input() || super::designer_owns_keys(ui.ctx()) {
+        return false;
+    }
+    ui.input_mut(|i| {
+        let fresh = i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
+        });
+        let taken = i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace) | i.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
+        taken && fresh
+    })
 }
 
 /// Does what the Media panel's tiles and buttons asked.
@@ -629,6 +748,16 @@ pub(crate) fn apply_acts(st: &mut State, acts: Vec<MediaAct>, now: f64) {
                     m.name = name;
                 }
             }
+            MediaAct::ChooseArchive => {
+                #[cfg(not(target_arch = "wasm32"))]
+                st.dialogs.pick_folder(crate::dialogs::Purpose::MediaArchive);
+            }
+            MediaAct::DeleteFile(path) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                delete_file(st, &path);
+                #[cfg(target_arch = "wasm32")]
+                let _ = path;
+            }
             MediaAct::Remove(i) => {
                 if i < st.comp.media_bin.len() {
                     let item = st.comp.media_bin.remove(i);
@@ -667,7 +796,6 @@ pub(crate) fn apply_acts(st: &mut State, acts: Vec<MediaAct>, now: f64) {
                 let layer = st.add_layer();
                 let n = st.comp.place_clips(layer, 0, items);
                 if let Some(l) = st.comp.layer_mut(layer) {
-                    l.name = name.clone();
                     l.autopilot = phosphor_engine::Autopilot::Random;
                     l.autopilot_beats = 0.0;
                 }
@@ -706,7 +834,6 @@ pub(crate) fn apply_acts(st: &mut State, acts: Vec<MediaAct>, now: f64) {
                     if l.autopilot == phosphor_engine::Autopilot::Off {
                         l.autopilot = phosphor_engine::Autopilot::Next;
                     }
-                    l.name = name.clone();
                 }
                 st.selected = Some(id);
                 st.notice = Some(format!("\"{name}\" plays on that layer: next / previous / random is in the Inspector"));
@@ -747,6 +874,8 @@ pub(crate) struct MediaTargets<'a> {
     pub playing: &'a std::collections::HashMap<String, Vec<String>>,
     /// The tile last clicked (`MediaView::picked`).
     pub picked: Option<&'a str>,
+    /// Where Delete moves files (`MediaView::archive`).
+    pub archive: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -802,6 +931,11 @@ pub(crate) fn media_tile(
         Stroke::new(1.0, crate::theme::line())
     };
     p.rect_stroke(thumb_rect, 4.0, stroke, StrokeKind::Inside);
+    // Backspace (or Delete) over a tile: Delete.
+    #[cfg(not(target_arch = "wasm32"))]
+    if resp.hovered() && delete_key(ui) {
+        acts.push(MediaAct::DeleteFile(item.path.clone()));
+    }
     if item.skip {
         // Skipped: dimmed, with the sign in the middle (it stays here but isn't played).
         p.rect_filled(thumb_rect, 4.0, Color32::from_black_alpha(150));
@@ -976,6 +1110,18 @@ pub(crate) fn media_tile(
         } else {
             crate::ui::hint(ui, "From a watched folder: Skip it to keep it out of the show");
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let to = archive_name(targets.archive);
+            if crate::ui::danger_button(ui, label(icon::TRASH, "Delete")).on_hover_text(format!("Moves the file to {to} and takes it out of Media (asks first only when a layer or clip uses it) · Backspace over a tile does the same")).clicked() {
+                acts.push(MediaAct::DeleteFile(item.path.clone()));
+                ui.close();
+            }
+            if crate::ui::command(ui, label(icon::FOLDER_OPEN, "Choose the archive folder…")).on_hover_text(format!("Where Delete moves files: now {to}")).clicked() {
+                acts.push(MediaAct::ChooseArchive);
+                ui.close();
+            }
+        }
     });
 }
 
@@ -1089,5 +1235,43 @@ mod click_tests {
         assert!(matches!(tile_acts(3, false, true), (Some(MediaAct::Assign(3)), None)));
         assert!(matches!(tile_acts(3, true, false), (None, None)));
         assert!(matches!(tile_acts(3, true, true), (None, None)));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod delete_tests {
+    use phosphor_engine::{Composition, MediaItem, SourceSpec};
+
+    #[test]
+    fn delete_moves_the_file_to_the_archive_and_out_of_the_app() {
+        let dir = std::env::temp_dir().join(format!("phosphor-delete-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mov");
+        std::fs::write(&file, b"not really a movie").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let movie = SourceSpec::Movie { name: "clip".into(), path: Some(path.clone()) };
+        let mut comp = Composition::default();
+        comp.media_bin.push(MediaItem { name: "clip".into(), path: path.clone(), ..Default::default() });
+        comp.media_bin.push(MediaItem { name: "other".into(), path: dir.join("other.mov").to_string_lossy().into_owned(), ..Default::default() });
+        let playing = comp.add_layer().id;
+        comp.layer_mut(playing).unwrap().source = movie.clone();
+        let holding = comp.add_layer().id;
+        comp.place_clips(holding, 0, vec![("clip".into(), movie)]);
+        assert_eq!(super::file_uses(&comp, &path), (1, 1));
+        assert!(super::delete_file_body(&comp, &path, None).contains("1 clip use it (they'll show it as missing) and 1 layer playing it now will go dark"));
+
+        let archive = dir.join("Archive");
+        let to = super::archive_file(&mut comp, &path, &archive).unwrap();
+        assert!(!file.exists(), "the file left where it was");
+        assert_eq!(to, Some(archive.join("clip.mov")), "it's in the archive");
+        assert!(archive.join("clip.mov").is_file());
+        assert_eq!(comp.media_bin.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["other"], "only that file left Media");
+        assert_eq!(comp.layer(playing).unwrap().source, SourceSpec::None, "the layer playing it went dark");
+        assert_eq!(super::file_uses(&comp, &path), (1, 0), "a clip holding it stays (shown as missing)");
+        // Gone already (by hand, in Finder): still taken out, no error.
+        comp.media_bin.push(MediaItem { name: "clip".into(), path: path.clone(), ..Default::default() });
+        assert_eq!(super::archive_file(&mut comp, &path, &archive).unwrap(), None);
+        assert_eq!(comp.media_bin.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

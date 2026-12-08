@@ -11,7 +11,9 @@ use crate::app::State;
 use crate::panels::{self, Tab, label};
 use crate::theme::{accent, WARN};
 
-/// Drag payload from the explorer: drop on a layer card, MASTER or a clip cell to apply.
+pub(crate) mod shader_categories;
+
+/// Drag payload from the explorer for a new layer, a clip cell, or an effect chain.
 #[derive(Clone, Copy, Debug)]
 pub struct PaletteDrag {
     pub effect: Option<&'static str>,
@@ -40,6 +42,7 @@ pub struct ExplorerState {
     pub search: String,
     /// "" = all, "★" = favorites, "hidden" = the hidden ones, otherwise a category name.
     pub category: String,
+    pub(crate) shader_categories: shader_categories::ShaderCategories,
     /// Show generators (sources) instead of effects.
     pub sources: bool,
     pub favorites: Vec<String>,
@@ -54,6 +57,8 @@ pub struct ExplorerState {
     /// The picture the effect tiles are shown on: None = the selected layer (it follows you), MASTER = the whole mix,
     /// else one layer whichever is selected.
     pub preview_on: Option<u64>,
+    /// A shader waiting for the answer to "Delete it from disk?" (its id).
+    pub deleting: Option<String>,
 }
 
 impl ExplorerState {
@@ -70,6 +75,17 @@ impl ExplorerState {
     /// The picked effect / source as it's set up, if `id` is the picked one.
     pub fn setup_for(&self, id: &str) -> Option<(Vec<f32>, Vec<ParamMod>, f32)> {
         (self.picked == Some(id)).then(|| (self.picked_values.clone(), self.picked_mods.clone(), self.picked_mix))
+    }
+
+    fn dismiss_preview_on_escape(&mut self, ctx: &egui::Context) {
+        if self.picked.is_some()
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.any_popup_open()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.picked = None;
+        }
     }
 }
 
@@ -155,11 +171,12 @@ fn picked_setup_header(ui: &mut egui::Ui, ex: &mut ExplorerState, desc: &'static
     crate::ui::help(ui, "Set it up here: the tile shows it, and it's added or dragged with these settings. Mix 0% adds it switched off, to bring in later from the Inspector");
 }
 
-fn matches(desc: &shaders::ShaderDesc, query: &str) -> bool {
+fn matches(categories: &shader_categories::ShaderCategories, desc: &shaders::ShaderDesc, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    let (cat, about) = shaders::info(desc.id);
+    let cat = categories.category(desc.id);
+    let (_, about) = shaders::info(desc.id);
     let hay = format!("{} {} {} {}", desc.name, desc.id, cat, about).to_lowercase();
     query.to_lowercase().split_whitespace().all(|w| hay.contains(w))
 }
@@ -183,7 +200,7 @@ fn tile_item(ex: &ExplorerState, desc: &'static shaders::ShaderDesc, index: usiz
 /// How the tiles work, for the help when nothing is picked.
 fn tiles_help(sources: bool) -> String {
     let verb = if sources { "use it" } else { "add it" };
-    format!("Click to pick and set it up · double-click or drag onto a layer, MASTER or a clip to {verb} · right-click for more")
+    format!("Click to set it up · double-click to {verb} · drag to Layers or Stack to stage it, or onto a clip · right-click for more")
 }
 
 /// Where the picked tile's Add buttons put it.
@@ -286,6 +303,104 @@ enum TileAction {
     Hide(String),
     EditCopy(&'static str),
     EditCustom(String),
+    EditCategory(&'static str),
+    Delete(&'static str),
+}
+
+/// Where a shader in the Effects panel lives on disk, if it's one of yours: a shader you made (Shader Editor), or an
+/// ISF / LUT file in one of your ISF folders. Built-in ones, the ISF collection Phosphor ships and other apps' are
+/// never deleted.
+/// (A shader that came with an opened show is in the Shader Editor too, but its file isn't in your effects folder:
+/// not offered.)
+#[cfg(not(target_arch = "wasm32"))]
+fn your_file(st: &State, id: &str) -> Option<std::path::PathBuf> {
+    if id.starts_with(shaders::CUSTOM_EFFECT) || id.starts_with(shaders::CUSTOM_GENERATOR) || id.starts_with(shaders::CUSTOM_BLEND) {
+        let sh = st.editor.shaders.iter().find(|s| s.id == id)?;
+        return effects_dir().map(|d| d.join(format!("{}.wgsl", sh.slug))).filter(|f| f.is_file());
+    }
+    st.isf.files.get(id).cloned()
+}
+
+/// How many layers and clips use this shader now (as their source or as an effect).
+#[cfg(not(target_arch = "wasm32"))]
+fn shader_uses(comp: &phosphor_engine::Composition, id: &str) -> usize {
+    let source = |s: &phosphor_engine::SourceSpec| matches!(s, phosphor_engine::SourceSpec::Generator(g) if g == id);
+    let layers = comp.layers.iter().filter(|l| source(&l.source)).count();
+    let clips = comp.layers.iter().flat_map(|l| l.clips.iter()).filter(|k| source(&k.source) || k.effects.iter().any(|e| e.effect == id)).count();
+    let effects = comp.all_effects().filter(|e| e.effect == id).count();
+    // As a layer's blend shader or transition, the launch transition, a clip's saved chain, a media file's effects.
+    let elsewhere = comp.layers.iter().filter(|l| l.mixer.as_deref() == Some(id) || l.transition_effect == id).count()
+        + usize::from(comp.launch.transition_effect == id)
+        + comp.layers.iter().flat_map(|l| l.clips.iter()).filter(|k| k.own.as_ref().is_some_and(|o| o.effects.iter().any(|e| e.effect == id))).count()
+        + comp.media_bin.iter().filter(|m| m.effects.iter().any(|e| e.effect == id)).count();
+    layers + clips + effects + elsewhere
+}
+
+/// Moves one of your shaders' file to Phosphor's archive (Archive/Shaders) and takes it out of the app (Effects
+/// panel, Shader Editor); what used it stops drawing it. One of Phosphor's own (or another app's) is hidden instead.
+#[cfg(not(target_arch = "wasm32"))]
+fn delete_shader(st: &mut State, id: &str) {
+    let name = shaders::effect(id).or_else(|| shaders::generator(id)).map_or_else(|| id.to_string(), |d| d.name.to_string());
+    let Some(file) = your_file(st, id) else {
+        if !st.explorer.hidden.iter().any(|h| h == id) {
+            st.explorer.hidden.push(id.to_string());
+        }
+        if st.explorer.picked.is_some_and(|p| p == id) {
+            st.explorer.picked = None;
+        }
+        st.notice = Some(format!("{name} is part of Phosphor: hidden (it's under Hidden if you want it back)"));
+        return;
+    };
+    let Some(archive) = crate::archive::shaders_dir() else { return };
+    // (An ISF shader's vertex stage is a file of its own beside it, and goes with it under the same name; a LUT's
+    // never is: a .vs beside a .cube belongs to a shader of the same name.)
+    let vs = file.with_extension("vs");
+    let isf = st.isf.files.contains_key(id);
+    let with_vs = isf && file.extension().is_some_and(|e| e == "fs" || e == "glsl") && vs.is_file();
+    let there = file.exists();
+    if there {
+        let files: Vec<&std::path::Path> = if with_vs { vec![&file, &vs] } else { vec![&file] };
+        if let Err(e) = crate::archive::move_together(&files, &archive) {
+            st.notice = Some(crate::ui::notice::problem(format!("Couldn't move {name} to the archive: {e}")));
+            return;
+        }
+    }
+    st.isf.files.remove(id);
+    if let Some(i) = st.editor.shaders.iter().position(|s| s.id == id) {
+        st.editor.shaders.remove(i);
+        st.editor.current = None;
+    }
+    match st.core.lock().engine.as_mut() {
+        Some(engine) => engine.remove_custom(id),
+        None => shaders::unregister_custom(id),
+    }
+    st.explorer.favorites.retain(|f| f != id);
+    st.explorer.hidden.retain(|h| h != id);
+    st.explorer.recent.retain(|r| r != id);
+    if st.explorer.picked.is_some_and(|p| p == id) {
+        st.explorer.picked = None;
+    }
+    log::info!(target: "phosphor::action", "shader archived: {name} to {}", archive.display());
+    st.notice = Some(if there { format!("{name} moved to Phosphor's archive (Archive/Shaders)") } else { format!("{name}'s file wasn't there any more: taken out of the lists") });
+}
+
+/// Delete asked for a tile: one of Phosphor's own is hidden at once; one of yours goes to the archive, asking first
+/// only when a layer or clip uses it.
+#[cfg(not(target_arch = "wasm32"))]
+fn ask_delete(ctx: &egui::Context, st: &mut State, id: &str) {
+    let uses = shader_uses(&st.comp, id);
+    if your_file(st, id).is_none() || uses == 0 {
+        delete_shader(st, id);
+        return;
+    }
+    let name = shaders::effect(id).or_else(|| shaders::generator(id)).map_or(id, |d| d.name);
+    let body = format!(
+        "It moves to Phosphor's archive (Archive/Shaders), so you can have it back. {}",
+        if uses == 1 { "It's in use in 1 place (a layer, clip, file or transition) and will stop showing there.".to_string() } else { format!("It's in use in {uses} places (layers, clips, files, transitions) and will stop showing there.") }
+    );
+    // (Always asked when in use: switching off the remove questions doesn't switch this one off.)
+    crate::ui::ask_confirm_always(ctx, "shader_delete", &format!("Delete \"{name}\"?"), &body, "Delete");
+    st.explorer.deleting = Some(id.to_string());
 }
 
 pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
@@ -335,10 +450,13 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
             }
             ui.separator();
             // Only categories that exist in the current list.
-            for cat in CATEGORY_ORDER {
-                if list.iter().any(|d| shaders::info(d.id).0 == *cat) {
-                    crate::ui::pick_value(ui, &mut st.explorer.category, cat.to_string(), *cat);
-                }
+            for cat in st.explorer.shader_categories.available(&list) {
+                crate::ui::pick_value(ui, &mut st.explorer.category, cat.clone(), cat);
+            }
+            ui.separator();
+            if crate::ui::command(ui, "Edit shader categories…").clicked() {
+                st.explorer.shader_categories.open(None);
+                ui.close();
             }
             #[cfg(target_os = "macos")]
             {
@@ -406,6 +524,15 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
     }
     // The picked tile and what to do with it; nothing changes on screen until you choose. Each button says where
     // it goes: the selected layer, the clip picked in the grid, or MASTER.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && !st.palette.open && st.fx_browser.is_none() && !st.projects.open
+        && !st.map_mode && st.control.learning.is_none()
+        && crate::ui::eyedropper::armed(ui.ctx()).is_none()
+        && !st.output.lock().is_ok_and(|outputs| outputs.values().any(|out| out.over_controls))
+        && list.iter().any(|d| st.explorer.picked == Some(d.id))
+    {
+        st.explorer.dismiss_preview_on_escape(ui.ctx());
+    }
     let picked = st.explorer.picked.and_then(|id| list.iter().find(|d| d.id == id).copied());
     let layer_target = st.selected.and_then(|id| st.comp.layer(id)).map(|l| (l.id, l.name.clone()));
     let clip_target = st.selected_clip.and_then(|(l, c)| st.comp.layer(l).and_then(|l| l.clips.get(c)).filter(|k| !k.is_empty()).map(|k| (l, c, k.name.clone())));
@@ -441,7 +568,7 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
                     }
                 }
                 picked_setup_header(ui, &mut st.explorer, d);
-                if crate::ui::small_command(ui, icon::X).on_hover_text("Unselect").clicked() {
+                if crate::ui::small_command(ui, icon::X).on_hover_text("Close preview (Esc)").clicked() {
                     st.explorer.picked = None;
                 }
             }
@@ -452,7 +579,7 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
             }
         }
     });
-    if let Some(d) = picked {
+    if let Some(d) = picked.filter(|d| st.explorer.picked == Some(d.id)) {
         picked_setup(ui, st, d, aspect);
     }
     // Shader packs: a row only while ISF is still importing or an FFGL plugin can't be used (otherwise the counts
@@ -483,12 +610,12 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
     let filtered: Vec<(usize, &'static shaders::ShaderDesc)> = list
         .iter()
         .enumerate()
-        .filter(|(_, d)| matches(d, &st.explorer.search))
+        .filter(|(_, d)| matches(&st.explorer.shader_categories, d, &st.explorer.search))
         .filter(|(_, d)| (st.explorer.category == "hidden") == st.explorer.hidden.iter().any(|h| h == d.id))
         .filter(|(_, d)| match st.explorer.category.as_str() {
             "" | "hidden" => true,
             "★" => st.explorer.favorites.iter().any(|f| f == d.id),
-            cat => shaders::info(d.id).0 == cat,
+            cat => st.explorer.shader_categories.category(d.id) == cat,
         })
         .map(|(i, d)| (i, *d))
         .collect();
@@ -527,7 +654,8 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
                         p.text(pic.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(18.0), crate::theme::ON_PICTURE_WEAK);
                     }
                 }
-                let (cat, about) = shaders::info(desc.id);
+                let cat = st.explorer.shader_categories.category(desc.id);
+                let (_, about) = shaders::info(desc.id);
                 p.text(egui::pos2(rect.left() + 6.0, pic.bottom() + 4.0), egui::Align2::LEFT_TOP, desc.name, egui::FontId::proportional(12.5), Color32::WHITE);
                 p.text(egui::pos2(rect.left() + 6.0, rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM, cat, egui::FontId::proportional(10.0), crate::theme::ON_PICTURE_WEAK);
                 let fav = st.explorer.favorites.iter().any(|f| f == desc.id);
@@ -548,6 +676,10 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
                     PaletteDrag { effect: Some(desc.id), generator: None }
                 };
                 resp.dnd_set_drag_payload(payload);
+                #[cfg(not(target_arch = "wasm32"))]
+                if resp.hovered() && crate::panels::delete_key(ui) {
+                    action = Some(TileAction::Delete(desc.id));
+                }
                 if resp.double_clicked() {
                     action = Some(TileAction::Apply(desc.id));
                 } else if resp.clicked() {
@@ -570,6 +702,10 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
                         action = Some(TileAction::Hide(desc.id.to_string()));
                         ui.close();
                     }
+                    if shader_categories::editable(desc.id) && crate::ui::command(ui, "Edit category…").clicked() {
+                        action = Some(TileAction::EditCategory(desc.id));
+                        ui.close();
+                    }
                     if desc.id.starts_with(shaders::CUSTOM_EFFECT) || desc.id.starts_with(shaders::CUSTOM_GENERATOR) || desc.id.starts_with(shaders::CUSTOM_BLEND) {
                         if crate::ui::command(ui, label(icon::CODE, "Edit in Shader Editor")).clicked() {
                             action = Some(TileAction::EditCustom(desc.id.to_string()));
@@ -582,6 +718,19 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
                         }
                     } else {
                         crate::ui::hint(ui, "Multi-pass / 3D effect: not editable yet");
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        ui.separator();
+                        let (text, tip) = if your_file(st, desc.id).is_some() {
+                            ("Delete", "Moves its file to Phosphor's archive (Archive/Shaders) and takes it out of the app (asks first only when a layer or clip uses it) · Backspace over a tile does the same")
+                        } else {
+                            ("Delete (hides it)", "Part of Phosphor: it's hidden from the lists (under Hidden to bring it back) · Backspace over a tile does the same")
+                        };
+                        if crate::ui::danger_button(ui, label(icon::TRASH, text)).on_hover_text(tip).clicked() {
+                            action = Some(TileAction::Delete(desc.id));
+                            ui.close();
+                        }
                     }
                 });
             }
@@ -659,7 +808,18 @@ pub fn explorer(ui: &mut egui::Ui, st: &mut State) {
             st.editor.current = st.editor.shaders.iter().position(|s| s.id == id);
             st.open_tab = Some(Tab::ShaderEditor);
         }
+        Some(TileAction::EditCategory(id)) => st.explorer.shader_categories.open(Some(id)),
+        #[cfg(target_arch = "wasm32")]
+        Some(TileAction::Delete(_)) => {}
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(TileAction::Delete(id)) => ask_delete(ui.ctx(), st, id),
         None => {}
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if st.explorer.deleting.is_some() && crate::ui::confirmed(ui.ctx(), "shader_delete")
+        && let Some(id) = st.explorer.deleting.take()
+    {
+        delete_shader(st, &id);
     }
 }
 
@@ -1290,14 +1450,17 @@ pub fn shader_editor(ui: &mut egui::Ui, st: &mut State) {
         compile(st, idx, true);
     }
     if let Some(i) = delete {
+        // (To the archive, as Delete in the Effects panel does.)
+        #[cfg(not(target_arch = "wasm32"))]
+        if your_file(st, &st.editor.shaders[i].id.clone()).is_some() {
+            let id = st.editor.shaders[i].id.clone();
+            delete_shader(st, &id);
+            return;
+        }
         let sh = st.editor.shaders.remove(i);
         match st.core.lock().engine.as_mut() {
             Some(engine) => engine.remove_custom(&sh.id),
             None => shaders::unregister_custom(&sh.id),
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dir) = effects_dir() {
-            let _ = std::fs::remove_file(dir.join(format!("{}.wgsl", sh.slug)));
         }
         st.editor.current = None;
     }
@@ -1475,10 +1638,10 @@ fn commands(st: &State) -> Vec<(String, Command)> {
         out.push((format!("{} Trigger column {}", icon::PLAY, c + 1), Command::TriggerColumn(c)));
     }
     for d in shaders::all_effects() {
-        out.push((format!("{} Add effect: {}  · {}", icon::MAGIC_WAND, d.name, shaders::info(d.id).0), Command::AddEffect(d.id)));
+        out.push((format!("{} Add effect: {}  · {}", icon::MAGIC_WAND, d.name, st.explorer.shader_categories.category(d.id)), Command::AddEffect(d.id)));
     }
     for d in shaders::all_generators() {
-        out.push((format!("{} Source: {}", icon::SPARKLE, d.name), Command::SetGenerator(d.id)));
+        out.push((format!("{} Source: {}  · {}", icon::SPARKLE, d.name, st.explorer.shader_categories.category(d.id)), Command::SetGenerator(d.id)));
     }
     out
 }
@@ -1626,23 +1789,33 @@ pub fn fx_browser_window(ctx: &egui::Context, st: &mut State) {
                 crate::ui::pick_value(ui, &mut b.category, "recent".to_string(), format!("{} Recent", icon::CLOCK_COUNTER_CLOCKWISE));
             }
             crate::ui::pick_value(ui, &mut b.category, "★".to_string(), format!("{} Favorites", icon::STAR));
-            for cat in CATEGORY_ORDER {
-                if list.iter().any(|d| shaders::info(d.id).0 == *cat) {
-                    crate::ui::pick_value(ui, &mut b.category, cat.to_string(), *cat);
+            let current = if b.category.is_empty() || b.category == "recent" || b.category == "★" {
+                "Categories".into()
+            } else {
+                b.category.clone()
+            };
+            crate::ui::dropdown(ui, "browse_shader_category", 130.0).selected_text(current).show_ui(ui, |ui| {
+                for cat in st.explorer.shader_categories.available(&list) {
+                    crate::ui::pick_value(ui, &mut b.category, cat.clone(), cat);
                 }
-            }
+                ui.separator();
+                if crate::ui::command(ui, "Edit shader categories…").clicked() {
+                    st.explorer.shader_categories.open(None);
+                    ui.close();
+                }
+            });
         });
         ui.separator();
         let mut shown: Vec<&'static shaders::ShaderDesc> = list
             .iter()
             .copied()
-            .filter(|d| matches(d, &b.search))
+            .filter(|d| matches(&st.explorer.shader_categories, d, &b.search))
             .filter(|d| !st.explorer.hidden.iter().any(|h| h == d.id))
             .filter(|d| match b.category.as_str() {
                 "" => true,
                 "★" => st.explorer.favorites.iter().any(|f| f == d.id),
                 "recent" => st.explorer.recent.iter().any(|r| r == d.id),
-                cat => shaders::info(d.id).0 == cat,
+                cat => st.explorer.shader_categories.category(d.id) == cat,
             })
             .collect();
         if b.category == "recent" {
@@ -1686,7 +1859,8 @@ pub fn fx_browser_window(ctx: &egui::Context, st: &mut State) {
                     if resp.clicked() {
                         picked = Some((d.id, ui.input(|i| i.modifiers.shift)));
                     }
-                    let (cat, about) = shaders::info(d.id);
+                    let cat = st.explorer.shader_categories.category(d.id);
+                    let (_, about) = shaders::info(d.id);
                     resp.on_hover_text(format!("{}  ·  {cat}\n{about}", d.name));
                 }
             });
@@ -1708,5 +1882,53 @@ pub fn fx_browser_window(ctx: &egui::Context, st: &mut State) {
     }
     if open {
         st.fx_browser = Some(b);
+    }
+}
+
+#[cfg(test)]
+mod preview_escape_tests {
+    use super::*;
+
+    #[test]
+    fn escape_dismisses_selected_sources_and_effects_but_leaves_open_menus_first() {
+        for desc in [shaders::generator("plasma").unwrap(), shaders::effect("vignette").unwrap()] {
+            for popup_open in [false, true] {
+                let ctx = egui::Context::default();
+                let mut explorer = ExplorerState::default();
+                explorer.pick(desc);
+                let events = vec![egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                }];
+                ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    if popup_open {
+                        egui::Popup::open_id(ui.ctx(), egui::Id::new("test_menu"));
+                    }
+                    explorer.dismiss_preview_on_escape(ui.ctx());
+                    assert_eq!(explorer.picked, popup_open.then_some(desc.id));
+                    assert_eq!(ui.input(|i| i.key_pressed(egui::Key::Escape)), popup_open);
+                }).textures_delta.clear();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use phosphor_engine::{Composition, SourceSpec};
+
+    #[test]
+    fn the_delete_question_counts_what_uses_the_shader() {
+        let mut comp = Composition::default();
+        assert_eq!(super::shader_uses(&comp, "invert"), 0);
+        let a = comp.add_layer().id;
+        comp.layer_mut(a).unwrap().source = SourceSpec::Generator("plasma".into());
+        let fx = comp.new_effect("invert").unwrap();
+        comp.layer_mut(a).unwrap().effects.push(fx);
+        let b = comp.add_layer().id;
+        comp.place_clips(b, 0, vec![("p".into(), SourceSpec::Generator("plasma".into())), ("q".into(), SourceSpec::Generator("other".into()))]);
+        let fx = comp.new_effect("invert").unwrap();
+        comp.layer_mut(b).unwrap().clips[1].effects.push(fx);
+        assert_eq!(super::shader_uses(&comp, "plasma"), 2, "a layer playing it and a clip holding it");
+        assert_eq!(super::shader_uses(&comp, "invert"), 2, "an effect on a layer and one on a clip");
     }
 }

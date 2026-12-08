@@ -51,6 +51,8 @@ mod calendar;
 #[cfg(not(target_arch = "wasm32"))]
 mod backups;
 #[cfg(not(target_arch = "wasm32"))]
+mod archive;
+#[cfg(not(target_arch = "wasm32"))]
 mod net_util;
 #[cfg(not(target_arch = "wasm32"))]
 mod cache_store;

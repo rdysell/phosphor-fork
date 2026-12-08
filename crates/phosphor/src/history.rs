@@ -192,7 +192,11 @@ fn same_source(a: &phosphor_engine::SourceSpec, b: &phosphor_engine::SourceSpec)
 /// What's playing on `from`, put onto `into`: the clip, its source and its own settings and effects (what a launch
 /// brings with it). Everything else about the layer (opacity, blend, its own effects, its clip grid) is left.
 fn carry_playback(from: &phosphor_engine::LayerState, into: &mut phosphor_engine::LayerState) {
-    into.source.clone_from(&from.source);
+    if from.source == phosphor_engine::SourceSpec::None && into.follows_source_name() && from.follows_source_name() {
+        into.name.clone_from(&from.name);
+        into.name_follows_source = from.name_follows_source;
+    }
+    into.replace_source(from.source.clone());
     into.active_clip = from.active_clip;
     into.generator_values.clone_from(&from.generator_values);
     into.generator_mods.clone_from(&from.generator_mods);
@@ -222,6 +226,7 @@ fn carry_playback(from: &phosphor_engine::LayerState, into: &mut phosphor_engine
 fn keep_live(current: &Composition, step: &mut Composition) {
     settle_volatile(current, step);
     if !undo_playback() {
+        step.column_voices.clone_from(&current.column_voices);
         for l in &mut step.layers {
             if let Some(now) = current.layers.iter().find(|n| n.id == l.id).filter(|n| playing_changed(n, l)) {
                 carry_playback(now, l);
@@ -332,6 +337,7 @@ impl History {
         // clip's settings, its effects, what it wrote back to the clip it replaced). Only that: an edit to the
         // same layer that hasn't settled yet (a fader held while autopilot moves on) stays an edit.
         if !undo_playback() {
+            committed.column_voices.clone_from(&comp.column_voices);
             for l in &mut committed.layers {
                 if let Some(src) = comp.layers.iter().find(|s| s.id == l.id).filter(|s| playing_changed(s, l)) {
                     carry_playback(src, l);
@@ -563,7 +569,7 @@ mod tests {
         settle(&mut h, &comp);
         let plays = |comp: &mut Composition, name: &str| {
             let l = comp.layer_mut(id).unwrap();
-            l.source = phosphor_engine::SourceSpec::Generator(name.into());
+            l.replace_source(phosphor_engine::SourceSpec::Generator(name.into()));
             l.active_clip = Some(name.len() as u64);
         };
         plays(&mut comp, "noise");

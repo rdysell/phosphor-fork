@@ -91,11 +91,7 @@ fn live_inputs(ui: &mut egui::Ui, st: &mut State) {
     if let Some((to, name, source)) = put {
         let layer = match to {
             Some(id) => id,
-            None => {
-                let l = st.comp.add_layer();
-                l.name = name.chars().take(32).collect();
-                l.id
-            }
+            None => st.add_layer(),
         };
         st.selected = Some(layer);
         st.launch_source(layer, source, Vec::new(), name, now);
@@ -189,7 +185,7 @@ fn input_row(ui: &mut egui::Ui, name: &str, source: &SourceSpec, glyph: &str, se
                 out = Some(selected);
             }
             let about = if about.is_empty() { String::new() } else { format!("\n{about}") };
-            r.on_hover_text(format!("{name}{about}\nDrag onto a layer or a clip cell · double-click: the selected layer"));
+            r.on_hover_text(format!("{name}{about}\nDrag to Layers or Stack to stage a new layer, or onto a clip cell · double-click: the selected layer"));
         });
     });
     out

@@ -49,14 +49,37 @@ pub struct IsfLibrary {
     scanning: bool,
     /// Shaders reloaded since start because their file changed (the Effects panel says so).
     pub reloaded: Vec<String>,
+    /// The file of each shader loaded from one of your folders (by effect id): what Delete from disk deletes.
+    pub files: std::collections::HashMap<String, std::path::PathBuf>,
+    /// A `Found::File` waiting for its shader's `Found::New`.
+    next_file: Option<(String, std::path::PathBuf)>,
 }
 
 /// From the scanner thread: a shader converted (or not), one converted again after its file changed, or the end of
 /// the first scan (the thread then keeps watching the folders).
 enum Found {
     New(Result<Loaded, String>),
+    /// The file a shader came from, when it's in one of your folders (sent before its `New`).
+    File(String, std::path::PathBuf),
     Changed(String, Result<Loaded, String>),
     ScanDone,
+}
+
+/// The folders where your own ISF shaders and LUTs are (not the ones Phosphor or another app ships): a shader found
+/// here can be deleted from the Effects panel.
+/// (Not /Library/Graphics/ISF: VDMX and other apps install their own shaders there for every user.)
+fn your_folders() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        dirs.push(home.join("Library/Graphics/ISF"));
+        dirs.push(home.join("Documents/VDMX Media/ISF"));
+    }
+    if let Some(d) = crate::show::storage_dir() {
+        dirs.push(d.join("isf"));
+        // Color-grading LUTs (.cube) you add.
+        dirs.push(d.join("luts"));
+    }
+    dirs
 }
 
 /// The shader, LUT and GLSL files in an ISF folder, two levels deep (MadMapper keeps each material in a folder).
@@ -222,15 +245,7 @@ fn lut_mixer(luts: &[(String, crate::lut::Lut)], split: bool) -> Loaded {
 /// Folders scanned for `.fs` files.
 pub fn folders() -> Vec<std::path::PathBuf> {
     let mut dirs = vec![std::path::PathBuf::from("/Library/Graphics/ISF")];
-    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        dirs.push(home.join("Library/Graphics/ISF"));
-        dirs.push(home.join("Documents/VDMX Media/ISF"));
-    }
-    if let Some(d) = crate::show::storage_dir() {
-        dirs.push(d.join("isf"));
-        // Color-grading LUTs (.cube) you add.
-        dirs.push(d.join("luts"));
-    }
+    dirs.extend(your_folders());
     // The looks Phosphor ships (scripts/make-luts.py); yours of the same name win.
     dirs.extend(bundled("luts"));
     dirs.extend(crate::show::shader_dir("isf"));
@@ -413,6 +428,16 @@ fn install(engine: &mut Engine, l: Loaded, replace: bool) {
 impl IsfLibrary {
     /// Starts scanning in the background.
     pub fn scan() -> Self {
+        if let Some(path) = crate::show::storage_dir().map(|dir| dir.join("shader-aliases.json")) {
+            match std::fs::read_to_string(path) {
+                Ok(json) => match serde_json::from_str(&json) {
+                    Ok(aliases) => shaders::set_isf_aliases(aliases),
+                    Err(error) => log::warn!("Couldn't read shader aliases: {error}"),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => log::warn!("Couldn't read shader aliases: {error}"),
+            }
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("phosphor-isf".into())
@@ -424,6 +449,7 @@ impl IsfLibrary {
                 // Every file loaded, with when it was last changed and a hash of what's in it (watched after the first scan).
                 let mut watched = Watched::default();
                 let dirs = folders();
+                let your_dirs: Vec<std::path::PathBuf> = your_folders();
                 // One file found (at the first scan, or dropped in a folder later): converted and sent unless a
                 // shader of that name is already loaded. Err = the app has gone (stop the thread).
                 let mut add = |path: std::path::PathBuf, luts: &mut Vec<(String, crate::lut::Lut)>, watched: &mut Watched| -> Result<(), ()> {
@@ -454,6 +480,11 @@ impl IsfLibrary {
                         let Some(result) = load(&path, &stem, &slug, fs) else { return Ok(()) };
                         result
                     };
+                    if let Ok(l) = &found
+                        && your_dirs.iter().any(|d| path.starts_with(d))
+                    {
+                        tx.send(Found::File(l.id.clone(), path.clone())).map_err(|_| ())?;
+                    }
                     tx.send(Found::New(found)).map_err(|_| ())
                 };
                 for dir in &dirs {
@@ -513,7 +544,7 @@ impl IsfLibrary {
                 }
             })
             .ok();
-        Self { rx: Some(rx), loaded: 0, skipped: 0, scanning: true, reloaded: Vec::new() }
+        Self { rx: Some(rx), loaded: 0, skipped: 0, scanning: true, reloaded: Vec::new(), files: Default::default(), next_file: None }
     }
 
     /// Registers whatever the scanner has converted so far. Call every frame.
@@ -522,6 +553,16 @@ impl IsfLibrary {
         loop {
             match rx.try_recv() {
                 Ok(Found::New(Ok(l))) => {
+                    // (Its file came just before it, if it's yours. Another file of the same id loading later
+                    // replaces it in the lists: what Delete would delete is then that one's, or none.)
+                    match self.next_file.take() {
+                        Some((id, path)) if id == l.id => {
+                            self.files.insert(id, path);
+                        }
+                        _ => {
+                            self.files.remove(&l.id);
+                        }
+                    }
                     if !self.scanning {
                         log::info!("ISF: {} added (new file in a shader folder)", l.name);
                     }
@@ -529,6 +570,7 @@ impl IsfLibrary {
                     self.loaded += 1;
                 }
                 Ok(Found::New(Err(_))) => self.skipped += 1,
+                Ok(Found::File(id, path)) => self.next_file = Some((id, path)),
                 Ok(Found::ScanDone) => self.scanning = false,
                 Ok(Found::Changed(name, Ok(l))) => {
                     log::info!("ISF: {name} changed on disk, reloaded");

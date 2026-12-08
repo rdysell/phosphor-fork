@@ -102,6 +102,7 @@ impl Uniforms {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -277,6 +278,19 @@ impl Gpu {
             self.pipelines.insert((entry, format), pipeline);
         }
     }
+
+    /// Copies a compiled shader into a renderer using the same device and pipeline layout.
+    pub(crate) fn copy_custom_to(&self, other: &mut Self, entry: &'static str) -> bool {
+        let Some(module) = self.custom_modules.get(entry) else { return false };
+        if other.custom_modules.get(entry) == Some(module) {
+            return false;
+        }
+        other.forget_custom(entry);
+        other.custom_modules.insert(entry, module.clone());
+        other.pipelines.extend(self.pipelines.iter().filter(|((name, _), _)| *name == entry)
+            .map(|(key, pipeline)| (*key, pipeline.clone())));
+        true
+    }
 }
 
 /// Every built-in entry a pass can draw: the fixed passes, every effect's (and its sub-passes'), every generator's.
@@ -429,6 +443,7 @@ pub(crate) fn texture_desc(
 }
 
 /// A GPU texture plus its default view and size.
+#[derive(Clone)]
 pub struct Target {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,

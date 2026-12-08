@@ -11,6 +11,24 @@ const TO_SPOUT: u64 = 8;
 const TO_VCAM: u64 = 16;
 
 impl State {
+    pub(super) fn sample_audio(&mut self) -> crate::audio::AudioAnalysis {
+        self.net_audio.clear();
+        self.net.take_audio(&mut self.net_audio);
+        if !self.net_audio.is_empty() {
+            self.audio.push_external(&self.net_audio);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::media::video::sound;
+            sound::set_tap(self.audio.is_clips());
+            if self.audio.is_clips() {
+                let mix = sound::take_tap();
+                self.audio.push_clips(&mix, sound::stats().0);
+            }
+        }
+        self.audio.update()
+    }
+
     /// Is an engine frame due now, at the chosen render rate?
     pub(crate) fn render_due(&mut self, now: f64) -> bool {
         match self.render_rate.fps() {
@@ -50,48 +68,38 @@ impl PhosphorApp {
         #[cfg(target_arch = "wasm32")]
         let beside = false;
         let heard = {
-            let State { clip_page, comp, core, audio, mod_inputs, clock, net, net_audio, notice, models, #[cfg(not(target_arch = "wasm32"))] tracker, #[cfg(not(target_arch = "wasm32"))] milkdrop, #[cfg(not(target_arch = "wasm32"))] gdrop, .. } = &mut self.state;
+            let State { clip_page, comp, core, audio, mod_inputs, clock, notice, models, #[cfg(not(target_arch = "wasm32"))] tracker, #[cfg(not(target_arch = "wasm32"))] milkdrop, #[cfg(not(target_arch = "wasm32"))] gdrop, .. } = &mut self.state;
             #[cfg(target_arch = "wasm32")]
             let _ = clip_page;
             let mut held = core.lock();
             let RenderCore { engine, media, mod_phases, .. } = &mut *held;
             let Some(engine) = engine.as_mut() else { return };
             // (The render thread plays the movies itself, with the project it's given.)
+            let playback = comp.with_column_voices();
             if !beside {
-                media.sync(comp, engine);
+                media.sync(&playback, engine);
                 #[cfg(not(target_arch = "wasm32"))]
                 media.preload_clips(comp, *clip_page, crate::panels::CLIP_PAGE_SIZE);
-                media.update_video(comp, engine, now);
+                media.update_video(&playback, engine, now);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            milkdrop.update(comp, engine, audio, now, &mut media.errors);
+            milkdrop.update(&playback, engine, audio, now, &mut media.errors);
             #[cfg(not(target_arch = "wasm32"))]
-            gdrop.update(comp, engine, audio);
-            for (id, e) in models.update(comp, engine) {
+            gdrop.update(&playback, engine, audio);
+            for (id, e) in models.update(&playback, engine) {
                 media.errors.insert(id, e);
             }
 
-            net_audio.clear();
-            net.take_audio(net_audio);
-            if !net_audio.is_empty() {
-                audio.push_external(net_audio);
-            }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                use crate::media::video::sound;
                 // Nothing chosen to listen to, but a clip with sound is playing: listen to the clips, so the beat
                 // and React work without anyone touching the Audio panel.
                 if audio.current().is_none() && !audio.is_open() && !audio.is_clips() && media.any_sound() {
                     audio.use_clips();
                     *notice = Some("Listening to the clips' sound for the beat (Audio panel to change)".into());
                 }
-                sound::set_tap(audio.is_clips());
-                if audio.is_clips() {
-                    let mix = sound::take_tap();
-                    audio.push_clips(&mix, sound::stats().0);
-                }
             }
-            let an = audio.update();
+            let an = audio.analysis();
             // Sound band modulators: up at once, down smoothly.
             for m in comp.modulators.iter_mut() {
                 if let Some([lo, hi]) = m.band {
@@ -101,12 +109,6 @@ impl PhosphorApp {
             }
             if phosphor_engine::shaders::any_audio_slots() && audio.is_open_or_clips() {
                 engine.set_audio(&audio.waveform(), audio.bins());
-            }
-            if an.beat {
-                clock.on_audio_beat(now, an.bpm, an.confidence);
-                if an.confidence >= 0.5 {
-                    clock.on_audio_downbeat(now, an.low);
-                }
             }
             let beat_phase = clock.phase(now);
             *mod_inputs = ModInputs {
@@ -486,7 +488,7 @@ impl PhosphorApp {
 
         // Rendering offline: a frame goes in once every movie has its picture (else the same moment renders again).
         let stream_due = match offline {
-            Some(o) => stream.running() && o.take(media.caught_up(comp)),
+            Some(o) => stream.running() && o.take(media.caught_up(&comp.with_column_voices())),
             None => rec_src.is_none() && stream.frame_due(now),
         };
         let net_due = net.frame_due(now);

@@ -540,6 +540,16 @@ impl MediaManager {
         let _ = changed;
     }
 
+    /// Fresh decoders for preview playback. Browser media bytes can be shared without sharing playback state.
+    pub(crate) fn preview(&self) -> Self {
+        Self {
+            dropped: self.dropped.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            preload: preload::Preloader::silent(),
+            ..Default::default()
+        }
+    }
+
     /// Pulls the newest due frame from every movie into the engine. `now` is the frame clock in seconds.
     #[cfg(not(target_arch = "wasm32"))]
     fn add_player(&mut self, layer: u64, mut player: video::VideoPlayer) {

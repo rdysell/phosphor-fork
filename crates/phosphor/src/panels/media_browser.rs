@@ -426,10 +426,12 @@ fn browse(ui: &mut egui::Ui, st: &mut State, acts: &mut Vec<MediaAct>) {
         }
     }
     let picked = st.media_view.picked.clone();
+    let archive = st.media_view.archive.clone();
     let targets = MediaTargets {
         layers: &layers,
         playing: &playing,
         picked: picked.as_deref(),
+        archive: archive.as_deref(),
     };
     let collections = st.comp.media_collections.clone();
     let mut open_dir = None;

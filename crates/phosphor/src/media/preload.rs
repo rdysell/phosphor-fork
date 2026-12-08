@@ -26,6 +26,7 @@ struct Warm {
 }
 
 pub struct Preloader {
+    silent: bool,
     warm: Vec<Warm>,
     /// Paths opening for the warm set.
     opening: HashSet<String>,
@@ -38,13 +39,18 @@ pub struct Preloader {
 impl Default for Preloader {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Preloader { warm: Vec::new(), opening: HashSet::new(), tx, rx, ready: Vec::new() }
+        Preloader { silent: false, warm: Vec::new(), opening: HashSet::new(), tx, rx, ready: Vec::new() }
     }
 }
 
 impl Preloader {
+    pub(super) fn silent() -> Self {
+        Self { silent: true, ..Default::default() }
+    }
+
     fn spawn(&self, path: String, done: impl FnOnce(String, Result<VideoPlayer, String>) -> Opened + Send + 'static) {
-        self.spawn_with(path, VideoPlayer::open, done);
+        let open = if self.silent { VideoPlayer::open_silent } else { VideoPlayer::open };
+        self.spawn_with(path, open, done);
     }
 
     fn spawn_with(&self, path: String, open: impl FnOnce(&str) -> Result<VideoPlayer, String> + Send + 'static, done: impl FnOnce(String, Result<VideoPlayer, String>) -> Opened + Send + 'static) {

@@ -451,7 +451,7 @@ impl crate::app::State {
             }
             let Some(show) = link.show_time() else { return now };
             if let Some((bpm, beats)) = link.beats(show) {
-                self.clock.follow_audio = false;
+                self.clock.set_audio_follow(false);
                 self.clock.follow_midi = false;
                 self.clock.bpm = bpm;
                 self.clock.set_beats(now, beats);

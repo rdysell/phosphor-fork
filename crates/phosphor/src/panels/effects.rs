@@ -264,7 +264,8 @@ fn prepare_effect(st: &mut State, effect: &str, values: Vec<f32>, mods: Vec<phos
 /// Adds an effect set up in advance (the explorer's picked tile) to a chain (MASTER, a layer, group, comp or a
 /// layer's clip chain).
 pub fn add_effect_as(st: &mut State, target: u64, effect: &str, values: Vec<f32>, mods: Vec<phosphor_engine::ParamMod>, mix: f32) {
-    let live = phosphor_engine::chain_clip(target).is_none_or(|k| st.comp.layers.iter().any(|l| l.clip_effects_from == phosphor_engine::EffectsOwner::Clip(k)));
+    let live = st.comp.layer(target).is_none_or(|layer| layer.enabled)
+        && phosphor_engine::chain_clip(target).is_none_or(|k| st.comp.layers.iter().any(|l| l.clip_effects_from == phosphor_engine::EffectsOwner::Clip(k)));
     let Some(fx) = prepare_effect(st, effect, values, mods, mix, live) else { return };
     let on = if target == phosphor_engine::MASTER_ID { "MASTER".to_string() } else if let Some(l) = phosphor_engine::chain_layer(target).and_then(|l| st.comp.layer(l)) { format!("the clip on layer \"{}\"", l.name) } else if let Some(k) = phosphor_engine::chain_clip(target) { format!("clip {k}") } else { st.comp.layer(target).map(|l| format!("layer \"{}\"", l.name)).or_else(|| st.comp.group(target).map(|g| format!("group \"{}\"", g.name))).or_else(|| st.comp.comp(target).map(|c| format!("comp \"{}\"", c.name))).unwrap_or_else(|| "?".into()) };
     log::info!(target: "phosphor::action", "effect added: {effect} on {on}");

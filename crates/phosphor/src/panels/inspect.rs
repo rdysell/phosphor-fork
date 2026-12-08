@@ -14,6 +14,11 @@ pub(crate) enum Focus {
 
 const KEY: &str = "inspector_focus";
 
+pub(crate) fn show_layer(ctx: &egui::Context, st: &State) {
+    let now = (st.selected, st.selected_surface, super::selected_widget(ctx));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEY), (Focus::Layer, now)));
+}
+
 /// What the Inspector should show this frame (and the row to switch, when more than one kind is selected).
 pub(crate) fn focus(ui: &mut egui::Ui, st: &State) -> Focus {
     let ctx = ui.ctx().clone();

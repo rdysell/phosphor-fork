@@ -241,9 +241,19 @@ pub fn plan(comp: &Composition) -> Plan {
         plan.media += 1;
     }
     for id in comp.used_shader_ids() {
-        if let Some(slug) = id.strip_prefix(shaders::ISF_EFFECT).or_else(|| id.strip_prefix(shaders::ISF_GENERATOR)) {
-            for f in find_isf(slug) {
-                let rel = format!("isf/{}", f.file_name().unwrap_or_default().to_string_lossy());
+        fn isf_slug(id: &str) -> Option<&str> {
+            id.strip_prefix(shaders::ISF_EFFECT).or_else(|| id.strip_prefix(shaders::ISF_GENERATOR)).or_else(|| id.strip_prefix(shaders::ISF_TRANSITION))
+        }
+        if let Some(slug) = isf_slug(id.as_str()) {
+            let canonical = shaders::custom_desc(&id).and_then(|d| isf_slug(d.id)).unwrap_or(slug);
+            for f in find_isf(canonical) {
+                let name = if slug == canonical {
+                    f.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                } else {
+                    let ext = f.extension().unwrap_or_default().to_string_lossy();
+                    format!("{slug}.{ext}")
+                };
+                let rel = format!("isf/{name}");
                 plan.files.push((f, rel));
             }
         } else if let Some(slug) = id.strip_prefix(shaders::CUSTOM_EFFECT).or_else(|| id.strip_prefix(shaders::CUSTOM_GENERATOR)).or_else(|| id.strip_prefix(shaders::CUSTOM_BLEND)) {

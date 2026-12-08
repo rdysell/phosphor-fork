@@ -3,6 +3,34 @@
 use super::*;
 
 impl PhosphorApp {
+    /// Applies a locally configured input change at launch, without interrupting an earlier running show.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn apply_next_audio_input(&mut self) {
+        let Some(path) = crate::show::storage_dir().map(|dir| dir.join("audio-input-next.txt")) else { return };
+        let Ok(device) = std::fs::read_to_string(&path) else { return };
+        let device = device.trim();
+        if device.is_empty() {
+            return;
+        }
+        let audio = &mut self.state.audio;
+        let previous = audio.current().map(str::to_string);
+        let was_open = audio.is_open();
+        match audio.open(Some(device)) {
+            Ok(()) => {
+                log::info!("Audio input set to {device}");
+                if let Err(e) = std::fs::remove_file(path) {
+                    log::warn!("Could not clear the requested audio input: {e}");
+                }
+            }
+            Err(e) => {
+                if was_open {
+                    let _ = audio.open(previous.as_deref());
+                }
+                self.state.notice = Some(crate::ui::notice::problem(e));
+            }
+        }
+    }
+
     /// Puts the show back the way it was before an unexpected quit (and says so).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore(&mut self, s: crate::recovery::Snapshot) {

@@ -3858,6 +3858,7 @@ dependencies = [
  "str0m",
  "ttf-parser",
  "tungstenite",
+ "unicode-segmentation",
  "ureq",
  "velato",
  "wasm-bindgen",

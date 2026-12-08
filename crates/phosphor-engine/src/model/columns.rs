@@ -35,6 +35,16 @@ impl Composition {
             },
             _ => true,
         });
+        // A laser's look per column moves with its column too.
+        for p in &mut self.lasers.projectors {
+            for c in cols.iter().rev() {
+                if *c < p.clips.len() {
+                    p.clips.remove(*c);
+                }
+            }
+        }
+        // A column's crossfader side moves with it (and goes with it).
+        self.column_cross_groups = std::mem::take(&mut self.column_cross_groups).into_iter().filter_map(|(c, side)| Some((moved(c)?, side))).collect();
         self.clip_columns -= cols.len();
         cols.len()
     }
@@ -59,6 +69,11 @@ mod tests {
         assert_eq!(comp.layers[0].clips.iter().map(|c| c.id).collect::<Vec<_>>(), [100, 103, 104]);
         let targets: Vec<_> = comp.control_maps.iter().map(|m| m.target.clone()).collect();
         assert_eq!(targets, [ControlTarget::TriggerColumn(2), ControlTarget::TriggerClip { layer: 3, slot: 1 }], "column 1's mapping went; the others moved left");
+        comp.set_column_cross_group(0, crate::CrossGroup::A);
+        comp.set_column_cross_group(2, crate::CrossGroup::B);
+        assert_eq!(comp.delete_columns(&[0]), 1);
+        assert_eq!((comp.column_cross_group(0), comp.column_cross_group(1)), (crate::CrossGroup::None, crate::CrossGroup::B), "a side moves with its column");
+        comp.clip_columns = 3;
         assert_eq!(comp.delete_columns(&[0, 1, 2]), 2, "one column always stays");
         assert_eq!(comp.clip_columns, 1);
     }

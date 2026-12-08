@@ -127,7 +127,7 @@ impl Engine {
     /// there, puts it on the stack at `opacity` (`current` moves on). Returns false when there's no result yet
     /// (blend the layer normally this frame).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn external_mix(&mut self, layer: u64, desc: &'static shaders::ShaderDesc, params: Vec<f32>, frame: &Frame, fit: FitMode, opacity: f32, base: usize, current: &mut Option<usize>, canvas: (u32, u32), passes: &mut Vec<Pass>) -> bool {
+    pub(super) fn external_mix(&mut self, layer: u64, desc: &'static shaders::ShaderDesc, params: Vec<f32>, frame: &Frame, fit: LayerFit, opacity: f32, base: usize, current: &mut Option<usize>, canvas: (u32, u32), passes: &mut Vec<Pass>) -> bool {
         let key = effect_key(layer, MIXER_SALT);
         // Like Resolume: a mixer with an "Opacity" setting gets the layer's opacity there (and isn't faded again).
         let mut params = params;

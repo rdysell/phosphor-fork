@@ -274,7 +274,7 @@ mod timing;
 #[cfg(test)]
 mod gpu_tests;
 
-use fit::{fit_transform, push_fit_copy, push_raw_copy};
+use fit::{LayerFit, fit_transform, push_fit_copy, push_raw_copy};
 use mesh::{MeshCache, MeshDraw, hash_points};
 
 /// Per-frame timing reported back to the app.
@@ -397,6 +397,10 @@ impl Engine {
         crate::shaders::set_audio_slots("gen_sound_halo", vec![(1, crate::shaders::AudioTexture::Fft)]);
         crate::shaders::set_audio_slots("gen_waveform", vec![(1, crate::shaders::AudioTexture::Wave)]);
         let gpu_timer = timing::GpuTimer::new(&gpu.device, &gpu.queue);
+        Self::with_gpu(gpu, gpu_timer)
+    }
+
+    fn with_gpu(gpu: Gpu, gpu_timer: Option<timing::GpuTimer>) -> Self {
         Self {
             gpu,
             layers: HashMap::new(),
@@ -450,6 +454,13 @@ impl Engine {
             failed_modules: HashMap::new(),
             builds: Default::default(),
         }
+    }
+
+    /// Shares the device and compiled shaders. Playback, render targets, feedback and readbacks start empty.
+    pub fn preview_renderer(&self) -> Self {
+        let mut renderer = Self::with_gpu(self.gpu.clone(), None);
+        renderer.plan_images.clone_from(&self.plan_images);
+        renderer
     }
 
     /// GPU time of the last measured frame, in milliseconds (None without timestamp support).
@@ -613,6 +624,8 @@ impl Engine {
 
     // "And God said, Let there be light: and there was light." Genesis 1:3 (KJV)
     pub fn render(&mut self, comp: &Composition, time: f32, mods: &ModInputs) -> FrameInfo {
+        let playback = comp.with_column_voices();
+        let comp = playback.as_ref();
         let (w, h) = (comp.width.max(16), comp.height.max(16));
         // (A jump in time, a pause: a normal step rather than a leap.)
         let step = time - self.last_time;
@@ -1075,7 +1088,7 @@ impl Engine {
             // How much of it shows in the mix: nothing when muted (solo elsewhere, Mix off), faded out, or its side
             // of the crossfader is down; nor when its group is faded out.
             let muted = (any_solo && !layer.solo) || !layer.in_mix;
-            let opacity = if muted { 0.0 } else { modulate(layer.opacity, 0.0, 1.0, layer.opacity_mod.as_ref(), mods) * layer.group.gain(comp.crossfader, comp.fader_curve) };
+            let opacity = if muted { 0.0 } else { modulate(layer.opacity, 0.0, 1.0, layer.opacity_mod.as_ref(), mods) * comp.crossfader_gain(layer) };
             let group_hidden = open_group.and_then(|g| comp.group(g)).is_some_and(|g| !self.group_seen(g, ctx));
             // Nothing shows it at full size: source and effects at its thumbnail's size, the thumbnail kept live for
             // cueing (`quiet`). Back in sight, it's drawn at full size that frame.
@@ -1178,7 +1191,11 @@ impl Engine {
                 (frame, at_thumb)
             };
             let placed_on = if at_thumb { (THUMBNAIL_WIDTH, thumb_h) } else { (w, h) };
-            self.push_thumbnail(layer.id, layer.fit, &frame, placed_on, thumb_h, passes);
+            let fit = LayerFit {
+                mode: layer.fit,
+                zoom: layer.beat_pulse.clamp(0.0, 0.5) * mods.beat_pulse(),
+            };
+            self.push_thumbnail(layer.id, fit, &frame, placed_on, thumb_h, passes);
             if wanted.contains(&layer.id) {
                 // Points keep their own size and precision (a model's vertices aren't resampled into the canvas).
                 let data = layer.is_data();
@@ -1193,7 +1210,7 @@ impl Engine {
                 let view = res.feed.as_ref().unwrap().view.clone();
                 match (&frame, data) {
                     (Frame::Rgb { view: from, .. }, true) => push_raw_copy(view.clone(), from.clone(), (fw, fh), passes),
-                    _ => push_fit_copy(view.clone(), &frame, (fw, fh), layer.fit, (fw, fh), passes),
+                    _ => push_fit_copy(view.clone(), &frame, (fw, fh), fit, (fw, fh), passes),
                 }
                 feeds.insert(layer.id, view);
             } else if let Some(res) = self.layers.get_mut(&layer.id) {
@@ -1204,7 +1221,7 @@ impl Engine {
                 if src == layer.id {
                     Target::ensure(&mut self.monitor_targets[i], &self.gpu.device, "monitor", mw, mh);
                     let view = self.monitor_targets[i].as_ref().unwrap().view.clone();
-                    push_fit_copy(view, &frame, (w, h), layer.fit, (mw, mh), passes);
+                    push_fit_copy(view, &frame, (w, h), fit, (mw, mh), passes);
                 }
             }
             if opacity <= 0.001 {
@@ -1218,15 +1235,15 @@ impl Engine {
                     Some(d) => {
                         let params = resolve_params(d, &layer.mixer_values, &[], mods);
                         if crate::shaders::is_external(d.entry) {
-                            self.external_mix(layer.id, d, params, &frame, layer.fit, opacity, 2, &mut group_current, (w, h), passes)
+                            self.external_mix(layer.id, d, params, &frame, fit, opacity, 2, &mut group_current, (w, h), passes)
                         } else {
-                            self.shader_blend(layer.id, d, params, &frame, layer.fit, opacity, 2, &mut group_current, (w, h), time, passes)
+                            self.shader_blend(layer.id, d, params, &frame, fit, opacity, 2, &mut group_current, (w, h), time, passes)
                         }
                     }
                     None => false,
                 };
                 if !mixed {
-                    self.push_blend(frame, layer.fit, opacity, layer.blend, place, 2, &mut group_current, (w, h), time, passes);
+                    self.push_blend(frame, fit, opacity, layer.blend, place, 2, &mut group_current, (w, h), time, passes);
                 }
             } else {
                 // A mixer plugin blends it its own way (normally until its first result is ready).
@@ -1234,15 +1251,15 @@ impl Engine {
                     Some(d) => {
                         let params = resolve_params(d, &layer.mixer_values, &[], mods);
                         if crate::shaders::is_external(d.entry) {
-                            self.external_mix(layer.id, d, params, &frame, layer.fit, opacity, 0, &mut current, (w, h), passes)
+                            self.external_mix(layer.id, d, params, &frame, fit, opacity, 0, &mut current, (w, h), passes)
                         } else {
-                            self.shader_blend(layer.id, d, params, &frame, layer.fit, opacity, 0, &mut current, (w, h), time, passes)
+                            self.shader_blend(layer.id, d, params, &frame, fit, opacity, 0, &mut current, (w, h), time, passes)
                         }
                     }
                     None => false,
                 };
                 if !mixed {
-                    self.push_blend(frame, layer.fit, opacity, layer.blend, place, 0, &mut current, (w, h), time, passes);
+                    self.push_blend(frame, fit, opacity, layer.blend, place, 0, &mut current, (w, h), time, passes);
                 }
             }
             // Everything that reads its picture is recorded: the next chain may draw in its pictures.
@@ -1279,14 +1296,14 @@ impl Engine {
 
     /// Blends `frame` onto a stack (accum `base`/`base + 1`, ping-ponged; `current` = which holds it so far).
     #[allow(clippy::too_many_arguments)]
-    fn push_blend(&self, frame: Frame, fit: FitMode, opacity: f32, blend: BlendMode, place: Option<[[f32; 4]; 6]>, base: usize, current: &mut Option<usize>, canvas: (u32, u32), time: f32, passes: &mut Vec<Pass>) {
+    fn push_blend(&self, frame: Frame, fit: impl Into<LayerFit>, opacity: f32, blend: BlendMode, place: Option<[[f32; 4]; 6]>, base: usize, current: &mut Option<usize>, canvas: (u32, u32), time: f32, passes: &mut Vec<Pass>) {
         let next = current.map_or(0, |c| 1 - c);
         let mut u = Uniforms::with_params(&[]);
         u.resolution = [canvas.0 as f32, canvas.1 as f32];
         u.time = time;
         u.opacity = opacity;
         u.mode = blend.shader_index();
-        u.uv_xform = fit_transform(frame.size(), canvas, fit);
+        fit.into().apply(&mut u, frame.size(), canvas);
         if let Some(p) = place {
             u.p[9..15].copy_from_slice(&p);
         }

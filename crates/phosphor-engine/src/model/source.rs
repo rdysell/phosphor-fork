@@ -47,11 +47,16 @@ pub struct TextStyle {
     pub font: String,
     /// Letter height as a fraction of the picture height.
     pub size: f32,
+    /// Fill color and opacity as straight RGBA.
     pub color: [u8; 4],
     pub align: TextAlign,
-    /// Dark outline width as a fraction of the letter height (0 = none).
+    /// Outline width as a fraction of the letter height (0 = none).
     pub outline: f32,
+    pub outline_color: [u8; 3],
     pub line_spacing: f32,
+    /// Width of the centered wrapping box as a fraction of the picture width. None uses manual line breaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_width: Option<f32>,
     /// Text in parts (a file's lines, sentences or words), shown one at a time: `text` is the part showing.
     pub parts: Vec<String>,
     pub part: usize,
@@ -152,7 +157,7 @@ impl LiveText {
 
 impl Default for TextStyle {
     fn default() -> Self {
-        Self { text: "PHOSPHOR".into(), font: "builtin:sans".into(), size: 0.18, color: [255, 255, 255, 255], align: TextAlign::Center, outline: 0.0, line_spacing: 1.0, parts: Vec::new(), part: 0, chunk_by: ChunkBy::Line, live: LiveText::Off, live_start: 0.0, live_source: String::new() }
+        Self { text: "PHOSPHOR".into(), font: "builtin:sans".into(), size: 0.18, color: [255, 255, 255, 255], align: TextAlign::Center, outline: 0.0, outline_color: [0; 3], line_spacing: 1.0, box_width: None, parts: Vec::new(), part: 0, chunk_by: ChunkBy::Line, live: LiveText::Off, live_start: 0.0, live_source: String::new() }
     }
 }
 
@@ -266,6 +271,10 @@ pub struct Clip {
     /// the layer's opacity as it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    /// The layer's blend mode when this clip plays; None (the default, and every older save) = the clip leaves the
+    /// layer's blend mode as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<crate::BlendMode>,
     /// A picture chosen for its cell in the grid (a PNG path); empty = from the source.
     pub thumb: String,
     /// The clip's own effects: they come with it wherever it plays, before the layer's effects.

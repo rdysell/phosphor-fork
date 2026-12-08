@@ -22,6 +22,9 @@ pub(crate) fn preset_bar(ui: &mut egui::Ui, st: &mut State, edit: bool, now: f64
             if r.clicked() {
                 recall = Some(i);
             }
+            if edit && crate::ui::small_command(ui, icon::FLOPPY_DISK).on_hover_text("Save the current values over this preset").clicked() {
+                update = Some(i);
+            }
             r.context_menu(|ui| {
                 crate::ui::rename_item(ui, ("surface_preset", i), &st.comp.surface.presets[i].name);
                 if crate::ui::command(ui, label(icon::FLOPPY_DISK, "Save the values now")).on_hover_text("This preset takes the widgets' values as they are now").clicked() {

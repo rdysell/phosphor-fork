@@ -117,7 +117,7 @@ impl Composition {
     pub fn layer_live(&self, layer: u64) -> bool {
         let Some(l) = self.layers.iter().find(|l| l.id == layer) else { return false };
         let any_solo = self.layers.iter().any(|l| l.solo);
-        l.enabled && l.in_mix && (!any_solo || l.solo) && l.opacity * l.group.gain(self.crossfader, self.fader_curve) > 0.001
+        l.enabled && l.in_mix && (!any_solo || l.solo) && l.opacity * self.crossfader_gain(l) > 0.001
     }
 
     pub fn inherited_effects(&self, layer: u64) -> Vec<(String, String, bool)> {

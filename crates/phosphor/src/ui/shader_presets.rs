@@ -69,6 +69,15 @@ pub(crate) fn presets_menu(ui: &mut egui::Ui, desc: &ShaderDesc, s: Settings, ke
                             ui.close();
                         }
                         // (Right after the name: a right-aligned row stretches a menu to the window's width.)
+                        if crate::ui::small_command(ui, icon::FLOPPY_DISK).on_hover_text("Save the current settings over this preset").clicked() {
+                            let saved = serde_json::to_string_pretty(&now(&p.name)).map_err(|e| e.to_string()).and_then(|json| store.save(file, &json));
+                            ui.ctx().data_mut(|d| {
+                                d.remove::<String>(egui::Id::new(FAILED));
+                                if let Err(e) = saved {
+                                    d.insert_temp(egui::Id::new(FAILED), e);
+                                }
+                            });
+                        }
                         if crate::ui::small_danger(ui, icon::TRASH).on_hover_text("Delete this preset").clicked() {
                             store.delete(file);
                         }

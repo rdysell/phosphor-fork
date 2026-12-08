@@ -377,19 +377,27 @@ fn mark_hap_r(input: &mut ff::format::context::Input) {
 impl VideoPlayer {
     /// Opens the file and starts decoding in the background. Errors are human-readable (shown in the UI).
     pub fn open(path: &str) -> Result<Self, String> {
+        Self::open_file(path, true)
+    }
+
+    pub(super) fn open_silent(path: &str) -> Result<Self, String> {
+        Self::open_file(path, false)
+    }
+
+    fn open_file(path: &str, sound: bool) -> Result<Self, String> {
         init();
         if crate::media::ilda::is_ilda(path) {
-            return Self::open(&crate::media::ilda::movie_for(path)?);
+            return Self::open_file(&crate::media::ilda::movie_for(path)?, sound);
         }
         if crate::media::lottie::is_lottie(path) {
-            return Self::open(&crate::media::lottie::movie_for(path)?);
+            return Self::open_file(&crate::media::lottie::movie_for(path)?, sound);
         }
         let started = std::time::Instant::now();
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
         let mut timing = TimingLog { name: name.clone(), started, quiet: false };
         let dec = match Decoder::open(path) {
             Ok(dec) => dec,
-            Err(e) if e.contains("no video stream") => return Self::open_audio_only(path, &name),
+            Err(e) if sound && e.contains("no video stream") => return Self::open_audio_only(path, &name),
             // (Not "can't open": nothing is wrong with the file, and it opens by itself once the drive is back.)
             Err(_) if crate::media::drive::on_other_drive(path) && crate::media::drive::readable(path).is_none() => {
                 timing.quiet = true;
@@ -398,7 +406,9 @@ impl VideoPlayer {
             Err(e) => return Err(format!("{name}: {e}")),
         };
         let mut p = Self::start(name, dec, false)?;
-        p.sound = sound::ClipAudio::open(path);
+        if sound {
+            p.sound = sound::ClipAudio::open(path);
+        }
         Ok(p)
     }
 

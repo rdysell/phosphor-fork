@@ -139,6 +139,34 @@ impl PresetStore {
         }
     }
 
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let to = safe(to.trim());
+        if to.is_empty() {
+            return Err("Give it a name first".into());
+        }
+        let from = safe(from);
+        if from == to {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = self.dir().ok_or("No settings folder available")?;
+            let old = dir.join(format!("{from}.{}", self.ext));
+            let new = dir.join(format!("{to}.{}", self.ext));
+            if let Err(e) = rename_without_overwrite(&old, &new) {
+                return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("A preset named {to} already exists")
+                } else {
+                    e.to_string()
+                });
+            }
+            self.refresh();
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err("Renaming these in the browser arrives with account sync".into())
+    }
+
     pub fn delete(&mut self, name: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = self.dir() {
@@ -153,6 +181,30 @@ impl PresetStore {
     fn dir(&self) -> Option<std::path::PathBuf> {
         crate::show::storage_dir().map(|d| d.join(self.folder))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_without_overwrite(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // Both paths are live C strings. RENAME_EXCL allows a case-only rename and protects other presets.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+fn rename_without_overwrite(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    // Creating the destination fails if it exists, even if another instance just saved it.
+    std::fs::hard_link(from, to)?;
+    if let Err(e) = std::fs::remove_file(from) {
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// A name that's safe as a file name.
@@ -209,6 +261,34 @@ pub fn merge_from_account(account: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn renaming_a_preset_keeps_its_contents_and_never_replaces_another() {
+        use std::{fs, io::ErrorKind};
+
+        let dir = std::env::temp_dir().join(format!("phosphor-preset-rename-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("Ask a Stranger.phosphor");
+        let taken = dir.join("Heart Singing.phosphor");
+        let renamed = dir.join("Workshop.phosphor");
+        fs::write(&old, br#"{"layers":[1,2,3]}"#).unwrap();
+        fs::write(&taken, b"existing preset").unwrap();
+
+        assert_eq!(super::rename_without_overwrite(&old, &taken).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"existing preset");
+        super::rename_without_overwrite(&old, &renamed).unwrap();
+        assert!(!old.exists());
+        assert_eq!(fs::read(&renamed).unwrap(), br#"{"layers":[1,2,3]}"#);
+
+        #[cfg(target_os = "macos")]
+        {
+            let lowercase = dir.join("workshop.phosphor");
+            super::rename_without_overwrite(&renamed, &lowercase).unwrap();
+            assert!(fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name() == "workshop.phosphor"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn only_entries_you_dont_have_come_in() {
         let account = r#"{"venues": {"Club": "{}", "Barn": "{}"}, "mappings": {"APC40": "[]"}, "nonsense": 3}"#;

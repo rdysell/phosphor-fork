@@ -242,11 +242,9 @@ impl Composition {
         if matches!(l.source, SourceSpec::None | SourceSpec::Generator(_))
             && let Some((desc, values)) = shuffled_generator(dice, 0.6)
         {
-            l.source = SourceSpec::Generator(desc.id.to_string());
+            l.replace_source(SourceSpec::Generator(desc.id.to_string()));
             l.generator_values = values;
             l.generator_mods.clear();
-            l.name = desc.name.to_string();
-            l.active_clip = None;
             l.playing = true;
         }
         l.effects = effects;

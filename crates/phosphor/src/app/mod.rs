@@ -45,6 +45,8 @@ mod cues;
 mod setlist;
 pub(crate) use cues::format_tc;
 mod controls;
+mod column_preview;
+pub(crate) use column_preview::column_preview_panel;
 pub(crate) mod render_core;
 #[cfg(not(target_arch = "wasm32"))]
 mod render_switch;
@@ -161,6 +163,8 @@ const KEY_TOOLTIPS: &str = "tooltips";
 /// How often autosave saves a changed project.
 pub(crate) const AUTOSAVE_MINUTES: u32 = 5;
 const KEY_WATCHED: &str = "watched_folders";
+/// Where Media › Delete moves files (`MediaView::archive`).
+const KEY_MEDIA_ARCHIVE: &str = "media_archive_dir";
 /// Set once the Library has been opened by default for an existing arrangement (0.2.67).
 const KEY_LIBRARY_DEFAULT: &str = "library_default_v1";
 const KEY_CONTROL: &str = "control";
@@ -229,6 +233,7 @@ pub struct OutputShared {
 pub enum Trigger {
     Clip { layer: u64, slot: usize },
     Column(usize),
+    AdvanceColumn(usize),
     Source { layer: u64, source: phosphor_engine::SourceSpec, values: Vec<f32>, name: String },
 }
 
@@ -238,7 +243,7 @@ impl Trigger {
         let all = id == phosphor_engine::MASTER_ID;
         match self {
             Trigger::Clip { layer, .. } | Trigger::Source { layer, .. } => all || *layer == id,
-            Trigger::Column(_) => all,
+            Trigger::Column(_) | Trigger::AdvanceColumn(_) => all,
         }
     }
 }
@@ -349,6 +354,7 @@ pub struct State {
     /// Color tracks: the color each last painted (only a change is sent).
     pub(crate) step_painted: HashMap<u64, [f32; 3]>,
     pub(crate) render_state: Option<egui_wgpu::RenderState>,
+    pub(crate) column_preview: Option<column_preview::ColumnPreview>,
     pub texture: Option<egui::TextureId>,
     texture_generation: u64,
     /// Per-layer thumbnail textures, keyed by layer id, with the size they were registered at.
@@ -551,6 +557,8 @@ pub struct State {
     pub isf: crate::isf_lib::IsfLibrary,
     /// Effect chain copied with the Copy button, for pasting onto another layer or MASTER.
     pub fx_clipboard: Vec<phosphor_engine::EffectState>,
+    /// Clips copied or cut from the grid (Cmd+C / Cmd+X): (layer offset, slot offset, clip) from the selected cell.
+    pub clip_clipboard: Vec<(isize, isize, phosphor_engine::Clip)>,
     pub thumbs: Thumbs,
     pub media_view: panels::MediaView,
     /// Map mode: click any control, then move a knob / send OSC / press a key to link them.
@@ -853,11 +861,17 @@ impl State {
         }
     }
 
-    pub fn load_composition(&mut self, comp: Composition) {
+    pub fn load_composition(&mut self, mut comp: Composition) {
+        self.column_preview = None;
         #[cfg(not(target_arch = "wasm32"))]
         crate::media::cuts::project_changed();
         // The timeline starts over, stopped, and changes nothing until it plays.
         (self.timeline_pos, self.timeline_play, self.timeline_applied) = (0.0, None, Some(0.0));
+        for layer in &mut comp.layers {
+            if layer.name_follows_source.is_none() {
+                layer.refresh_source_name();
+            }
+        }
         self.selected = comp.layers.last().map(|l| l.id);
         self.comp_followed = None;
         self.comp = comp;
@@ -906,7 +920,7 @@ impl State {
     pub fn trigger(&mut self, t: Trigger, now: f64) {
         let locked = match &t {
             Trigger::Clip { layer, slot } => self.comp.control_locked(&phosphor_engine::ControlTarget::TriggerClip { layer: *layer, slot: *slot }),
-            Trigger::Column(c) => self.comp.control_locked(&phosphor_engine::ControlTarget::TriggerColumn(*c)),
+            Trigger::Column(c) | Trigger::AdvanceColumn(c) => self.comp.control_locked(&phosphor_engine::ControlTarget::TriggerColumn(*c)),
             Trigger::Source { .. } => false,
         };
         if locked {
@@ -920,6 +934,13 @@ impl State {
         if let Trigger::Source { layer, .. } = &t {
             let l = *layer;
             self.pending_triggers.retain(|p| !matches!(p, Trigger::Source { layer, .. } if *layer == l));
+        }
+        // A second press before the beat cancels the queued column toggle.
+        if matches!(t, Trigger::Column(_))
+            && let Some(i) = self.pending_triggers.iter().position(|p| *p == t)
+        {
+            self.pending_triggers.remove(i);
+            return;
         }
         if !self.pending_triggers.contains(&t) {
             self.pending_triggers.push(t);
@@ -977,7 +998,7 @@ impl State {
         use phosphor_engine::AppControl as A;
         let press = v > 0.5;
         match a {
-            A::Tempo => self.clock.bpm = unit_to(v, 40.0, 300.0, false),
+            A::Tempo => self.clock.set_tempo(now, unit_to(v, 40.0, 300.0, false)),
             A::TapTempo if press => self.clock.tap(now),
             A::Resync if press => {
                 self.clock.resync(now);
@@ -987,11 +1008,7 @@ impl State {
                 }
             }
             A::FollowAudio => {
-                self.clock.follow_audio = if v == FLIP { !self.clock.follow_audio } else { press };
-                // AUTO on again: the music decides where beat one is again.
-                if self.clock.follow_audio {
-                    self.clock.bar_by_hand = false;
-                }
+                self.clock.set_audio_follow(if v == FLIP { !self.clock.follow_audio } else { press });
             }
             A::AudioGain => self.audio.gain = unit_to(v, 0.1, 10.0, true),
             A::KickThreshold => self.audio.beats.sensitivity = unit_to(v, 1.1, 3.0, false),
@@ -1108,12 +1125,12 @@ impl State {
         let all = id == phosphor_engine::MASTER_ID;
         // Launches still waiting for the beat or bar are cancelled too: they would put the clips straight back.
         self.pending_triggers.retain(|t| !t.lands_on(id));
-        let in_comp: Vec<u64> = self.comp.layers.iter().filter(|l| self.comp.in_open_comp(l)).map(|l| l.id).collect();
-        for l in self.comp.layers.iter_mut().filter(|l| if all { in_comp.contains(&l.id) } else { l.id == id }) {
-            l.stop(now as f32, secs);
-            l.flash_return = None;
-            l.collection = None;
-            l.autopilot = phosphor_engine::Autopilot::Off;
+        let rows: Vec<_> = self.comp.layers.iter().filter(|l| if all { self.comp.in_open_comp(l) } else { l.id == id }).map(|l| l.id).collect();
+        for row in rows {
+            if let Some(l) = self.comp.layer_mut(row) {
+                l.stop_playback(now as f32, secs);
+            }
+            self.comp.stop_column_voices(row, now as f32, secs);
         }
     }
 
@@ -1158,7 +1175,10 @@ impl State {
                     log::info!(target: "phosphor::action", "clip played: layer \"{}\" slot {}: {}", l.name, slot + 1, c.source.describe());
                 }
             }
-            Trigger::Column(c) => log::info!(target: "phosphor::action", "column {} played", c + 1),
+            Trigger::Column(c) if self.comp.playing_columns().any(|slot| slot == *c) => {
+                log::info!(target: "phosphor::action", "column {} stopped", c + 1);
+            }
+            Trigger::Column(c) | Trigger::AdvanceColumn(c) => log::info!(target: "phosphor::action", "column {} played", c + 1),
             Trigger::Source { layer, source, name, .. } => {
                 log::info!(target: "phosphor::action", "source set: layer \"{}\": {} ({name})", self.comp.layer(*layer).map_or("?", |l| l.name.as_str()), source.describe());
             }
@@ -1170,6 +1190,7 @@ impl State {
         match t {
             Trigger::Clip { layer, slot } => self.comp.press_clip(layer, slot, now),
             Trigger::Column(col) => self.comp.trigger_column(col, now),
+            Trigger::AdvanceColumn(col) => self.comp.advance_column(col, now),
             Trigger::Source { layer, source, values, name } => self.comp.set_layer_source(layer, source, values, name, now),
         }
     }

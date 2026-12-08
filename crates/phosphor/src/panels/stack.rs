@@ -5,7 +5,7 @@
 
 use super::clip_grid::*;
 use super::groups::GroupAction;
-use super::layers::LayerAction;
+use super::layers::{LayerAction, LayerDropView, LayerDropZones, LayerInsertion, apply_layer_drop};
 use super::*;
 use phosphor_engine::{Comp, Composition, LayerGroup};
 
@@ -28,9 +28,6 @@ struct StackActs {
     drop: Option<(u64, u64)>,
     /// Stop every layer in this list (the launch fade applies).
     stop: Vec<u64>,
-    launch: Option<(u64, SourceDrag)>,
-    media_launch: Option<(u64, usize)>,
-    palette: Option<(u64, crate::explorer::PaletteDrag)>,
 }
 
 pub(crate) enum CompBandAct {
@@ -48,7 +45,8 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
     transport_bar(ui, st);
     stack_toolbar(ui, st, now);
     ui.add_space(2.0);
-    let (grid, mut out) = Grid::new(ui, st);
+    let grid = Grid::new(ui, st);
+    let mut out = RowOut::default();
     let aspect = grid.aspect;
     let strip_w = strip_width(ui.available_width());
     let feeds = super::layers::feed_choices(&st.comp);
@@ -59,10 +57,14 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
     // Where the layer strips are (Delete / Space act on the selected layer only with the pointer over them).
     let mut strips = egui::Rect::NOTHING;
     let mut keys = None;
+    let locked = st.controls_locked;
+    let mut insertion = LayerDropZones::new(ui, LayerDropView::Stack);
+    let source_drop;
+    let grid_area;
     {
         // (Each layer's media problem, read once: the players are shared with the render thread.)
         let media_errors = st.core.lock().media.errors.clone();
-        let State { comp, thumbs, clip_cells, preview_wants, preview_keys, preview_textures, layer_textures, selected, also_selected, also_clips, .. } = st;
+        let State { comp, thumbs, clip_cells, preview_wants, preview_keys, preview_textures, layer_textures, selected, also_selected, selected_clip, also_clips, .. } = st;
         let ctx = ui.ctx().clone();
         let mut cx = CellCtx { thumbs, clip_cells, preview_wants, preview_keys, preview_textures, also_clips, ctx };
         let sel_is_layer = selected.is_some_and(|s| comp.layers.iter().any(|l| l.id == s));
@@ -73,7 +75,8 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
         if let Some(x) = to {
             area = area.horizontal_scroll_offset(x);
         }
-        area.show(ui, |ui| {
+        let scroll = area.show(ui, |ui| {
+            let strip_left = ui.next_widget_position().x;
             // Comps are bands, the later (on top in the master) first. No comps, or one plain one: just the layers.
             let comp_ids: Vec<Option<u64>> = if comp.comps.is_empty() { vec![None] } else { comp.comps.iter().rev().map(|c| Some(c.id)).collect() };
             let many = comp.comps.len() > 1;
@@ -97,6 +100,8 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
                     folded = c.collapsed;
                 }
                 if folded {
+                    let above = comp.comp_layers(cid).last().map(|layer| layer.id);
+                    insertion.marker(ui, LayerInsertion { comp: cid, above, parent: None });
                     continue;
                 }
                 let n = comp.layers.len();
@@ -107,9 +112,11 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
                     }
                     // A group's band goes above its top member; folded groups hide their members.
                     let parent = comp.layers[idx].parent;
+                    let above = Some(comp.layers[idx].id);
                     if let Some(gid) = parent {
                         let top = comp.layers.get(idx + 1).is_none_or(|l| l.parent != Some(gid));
                         if top && let Some(g) = comp.groups.iter_mut().find(|g| g.id == gid) {
+                            insertion.marker(ui, LayerInsertion { comp: cid, above, parent: None });
                             let thumb = layer_textures.get(&gid).map(|(t, _)| *t);
                             let members: Vec<u64> = comp.layers.iter().filter(|l| l.parent == Some(gid)).map(|l| l.id).collect();
                             let (select, act, stop, dropped) = group_band(ui, g, thumb, aspect, *selected == Some(gid), members.len(), band.is_some());
@@ -132,6 +139,7 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
                             continue;
                         }
                     }
+                    insertion.marker(ui, LayerInsertion { comp: cid, above, parent });
                     let layer = &mut comp.layers[idx];
                     let thumb = layer_textures.get(&layer.id).map(|(t, _)| *t);
                     let err = media_errors.get(&layer.id).cloned();
@@ -154,6 +162,8 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
                                 }
                             } else {
                                 also_selected.clear();
+                                *selected_clip = None;
+                                cx.also_clips.clear();
                                 *selected = Some(layer.id);
                             }
                         }
@@ -166,32 +176,37 @@ pub(crate) fn stack(ui: &mut egui::Ui, st: &mut State) {
                         if let Some(from) = o.dropped {
                             acts.drop = Some((from, layer.id));
                         }
-                        if let Some(m) = o.dropped_media {
-                            acts.media_launch = Some((layer.id, m));
-                        }
-                        if let Some(d) = o.dropped_source {
-                            acts.launch = Some((layer.id, d));
-                        }
-                        if let Some(d) = o.dropped_palette {
-                            acts.palette = Some((layer.id, d));
-                        }
                         super::clip_grid::clip_cells(ui, &grid, &mut cx, layer, idx, &mut out);
                     });
-                    strips = strips.union(egui::Rect::from_min_size(row.response.rect.min, egui::vec2(strip_w + indent, row.response.rect.height())));
+                    let strip_rect = egui::Rect::from_min_size(row.response.rect.min, egui::vec2(strip_w + indent, row.response.rect.height()));
+                    insertion.layer(strip_rect, layer.id);
+                    strips = strips.union(strip_rect);
                 }
+                insertion.marker(ui, LayerInsertion { comp: cid, above: None, parent: None });
             }
             if comp.layers.is_empty() {
-                crate::ui::empty_note(ui, "No layers yet: + Layer above (or drop files onto the window).");
+                crate::ui::empty_note(ui, "Add a layer above or drop media, a source or a shader here.");
             }
             ui.add_space(6.0);
             master_strip(ui, comp, *selected == Some(MASTER_ID), &mut acts, selected);
             crate::ui::carry_scroll(ui);
             keys = super::layers::layer_list_keys(ui, strips.intersect(ui.clip_rect()), *selected);
+            strip_left
         });
+        let area = egui::Rect::from_min_max(
+            egui::pos2(scroll.inner, scroll.inner_rect.top()),
+            egui::pos2(scroll.inner + strip_w, scroll.inner_rect.bottom()),
+        ).intersect(scroll.inner_rect);
+        source_drop = insertion.finish(ui, area, locked);
+        grid_area = scroll.inner_rect;
     }
     super::layers::apply_layer_keys(st, keys);
     apply_row_out(ui, st, out, now);
+    grid_keys(ui, st, grid_area);
     apply_stack_acts(st, acts, now);
+    if let Some((at, source)) = source_drop {
+        apply_layer_drop(st, at, source, now);
+    }
 }
 
 /// + Layer (one, several, from a folder of clips), + Group, Stop all, Mute all.
@@ -305,9 +320,6 @@ struct StripOut {
     action: Option<LayerAction>,
     stop: bool,
     dropped: Option<u64>,
-    dropped_media: Option<usize>,
-    dropped_source: Option<SourceDrag>,
-    dropped_palette: Option<crate::explorer::PaletteDrag>,
 }
 
 /// One layer's strip: picture (select, drag to reorder), eye, solo, mute, stop, name (menu), source; opacity, blend,
@@ -344,18 +356,24 @@ fn layer_strip(ui: &mut egui::Ui, layer: &mut LayerState, s: &Strip, out: &mut R
                         if crate::ui::small_command(ui, icon::STOP).on_hover_text("Stop: clear what this layer plays (launch fade)").clicked() {
                             o.stop = true;
                         }
-                        let name: String = layer.name.chars().take(18).collect();
+                        let name = crate::ui::short_name(&layer.name, 18);
                         let name = RichText::new(name).strong();
                         let name = if s.dimmed { name.color(crate::theme::weak()) } else if s.is_selected { name.color(accent()) } else { name };
+                        let response = crate::ui::command(ui, name).on_hover_text(format!("{} · Double-click to rename", layer.name));
+                        if response.clicked() {
+                            o.select = true;
+                        }
+                        if response.double_clicked() {
+                            crate::ui::ask_rename(ui.ctx(), ("stack_rename", layer.id), &layer.name);
+                        }
                         let (mut fill, mut beat_all, mut row_midi) = (false, false, None);
-                        let r = ui.menu_button(name, |ui| {
+                        ui.menu_button(icon::DOTS_THREE, |ui| {
                             super::clips::row_menu(ui, layer, &mut fill, &mut beat_all, &mut row_midi);
                             ui.separator();
                             layer_menu(ui, layer, s.others, &mut o);
-                        });
-                        r.response.on_hover_text(format!("{} · click: fill, the beat, MIDI, autopilot, duplicate, group, delete…", layer.name));
+                        }).response.on_hover_text("Layer options");
                         if let Some(n) = crate::ui::renamed(ui.ctx(), ("stack_rename", layer.id)) {
-                            layer.name = n;
+                            layer.rename(n);
                         }
                         if fill {
                             out.fill_row = Some(layer.id);
@@ -401,12 +419,9 @@ fn layer_strip(ui: &mut egui::Ui, layer: &mut LayerState, s: &Strip, out: &mut R
             });
         })
         .response;
-    // Drop targets: a dragged layer (reorder), a media bin item or a live input (play it), a palette (effect).
+    // A dragged layer reorders here. Media, inputs and shaders use the stack's insertion lines.
     o.dropped = crate::ui::drop_payload::<u64>(&resp).map(|p| *p);
-    o.dropped_media = crate::ui::drop_payload::<MediaDrag>(&resp).map(|p| p.0);
-    o.dropped_source = crate::ui::drop_payload::<SourceDrag>(&resp).map(|p| (*p).clone());
-    o.dropped_palette = crate::ui::drop_payload::<crate::explorer::PaletteDrag>(&resp).map(|p| *p);
-    let hovering = resp.dnd_hover_payload::<u64>().is_some_and(|p| *p != layer.id) || resp.dnd_hover_payload::<SourceDrag>().is_some() || resp.dnd_hover_payload::<MediaDrag>().is_some() || resp.dnd_hover_payload::<crate::explorer::PaletteDrag>().is_some();
+    let hovering = resp.dnd_hover_payload::<u64>().is_some_and(|p| *p != layer.id);
     if hovering {
         ui.painter().rect_stroke(resp.rect, 4.0, Stroke::new(2.0, accent()), StrokeKind::Outside);
     }
@@ -716,17 +731,6 @@ fn apply_stack_acts(st: &mut State, acts: StackActs, now: f64) {
     }
     if !acts.stop.is_empty() {
         stop_layers(st, &acts.stop, now);
-    }
-    if let Some((layer, m)) = acts.media_launch
-        && let Some(item) = st.comp.media_bin.get(m).cloned()
-    {
-        st.launch_source(layer, crate::media::spec_for_path(&item.path), Vec::new(), item.name, now);
-    }
-    if let Some((layer, d)) = acts.launch {
-        st.launch_source(layer, d.source, Vec::new(), d.name, now);
-    }
-    if let Some((target, d)) = acts.palette {
-        crate::explorer::apply_palette(st, d, Some(target));
     }
 }
 

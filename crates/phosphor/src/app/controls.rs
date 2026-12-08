@@ -143,7 +143,9 @@ impl PhosphorApp {
                 st.control.inject(&mut st.comp, crate::control::Incoming { source, value: if pressed { 1.0 } else { 0.0 } });
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if (st.map_mode || st.control.learning.is_some())
+            && ctx.input_mut(|i| i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             // Esc cancels the control being learned, then leaves Map mode.
             if st.control.learning.take().is_none() {
                 st.map_mode = false;

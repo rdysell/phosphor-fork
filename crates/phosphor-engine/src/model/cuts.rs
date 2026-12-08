@@ -43,7 +43,7 @@ impl Composition {
     }
 
     /// The cut movie file `path` plays with when nothing else says: what the media list remembers, or all of it.
-    fn file_cut(&self, path: &str) -> (f32, f32, f32) {
+    pub(super) fn file_cut(&self, path: &str) -> (f32, f32, f32) {
         self.media_bin.iter().find(|m| m.path == path).and_then(|m| m.settings.as_ref()).map_or(WHOLE, |s| (s.loop_in, s.loop_out, s.loop_beats))
     }
 

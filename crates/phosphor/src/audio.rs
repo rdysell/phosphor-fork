@@ -9,6 +9,10 @@ pub struct AudioAnalysis {
     pub high: f32,
     /// A beat (kick) was detected this frame.
     pub beat: bool,
+    /// Seconds from the latest input sample back to the beat detected this frame.
+    pub beat_age: f32,
+    /// Bass level at the detected onset, for downbeat tracking.
+    pub beat_strength: f32,
     /// 1 on a beat, decaying over ~150 ms.
     pub beat_env: f32,
     /// Estimated tempo (0 until a few beats were heard) and how steady it is (0..1).
@@ -41,6 +45,7 @@ impl Envelope {
 
 /// A tempo put in the range dance music is felt in (78 to 156 BPM) by halving or doubling: kicks heard on the
 /// off-beats too read as twice the tempo, and the clock jumped between the two (owner, 2026-12-06: "jumping all over").
+#[cfg_attr(not(test), allow(dead_code))] // (The fork's detector reads above 156 BPM; upstream's test keeps it.)
 pub fn dance_range(bpm: f32) -> f32 {
     let mut b = bpm;
     if !(b.is_finite() && b > 0.0) {
@@ -55,22 +60,46 @@ pub fn dance_range(bpm: f32) -> f32 {
     b
 }
 
-/// Kick/beat detection from low-frequency energy, plus a tempo estimate from the gaps between beats.
+/// Kick/beat detection from low-frequency energy, plus a tempo estimate.
+///
+/// Any bass attack can be a detected beat, so a bass line between the kicks makes the gaps between detected beats
+/// half (or a quarter) of the beat. The tempo is therefore found in two steps: the pulse of the kick band over the
+/// last few seconds (`pulse_period`) says how long a beat is, then the detected beats that sit that far apart (one,
+/// two… beats) give the exact tempo.
 pub struct BeatTracker {
     /// Higher = needs a stronger kick (1.2 … 3).
     pub sensitivity: f32,
     avg: f32,
     prev: f32,
+    above_threshold: bool,
     since_last: f32,
-    intervals: std::collections::VecDeque<f32>,
+    /// Seconds since the tracker started (beat times are on this clock).
+    clock: f64,
+    /// Times of the latest detected beats.
+    beat_times: std::collections::VecDeque<f64>,
+    /// How sharply the kick band rose, one value per `process` call, for the last `PULSE_SECS`.
+    onsets: std::collections::VecDeque<f32>,
+    /// The `dt` the onsets were measured at (they are only compared while it stays the same).
+    onset_dt: f32,
     env: f32,
     bpm: f32,
     confidence: f32,
 }
 
+/// Seconds of kick-band rhythm the beat length is read from.
+const PULSE_SECS: f32 = 8.0;
+/// The tempo range a beat is looked for in.
+const MIN_BPM: f32 = 55.0;
+const MAX_BPM: f32 = 210.0;
+/// A pulse faster than this whose every other hit is weaker is read as half as fast (see `pulse_period`).
+const HALVE_ABOVE_BPM: f32 = 160.0;
+
 impl Default for BeatTracker {
     fn default() -> Self {
-        Self { sensitivity: 1.5, avg: 0.0, prev: 0.0, since_last: 0.0, intervals: Default::default(), env: 0.0, bpm: 0.0, confidence: 0.0 }
+        Self {
+            sensitivity: 1.5, avg: 0.0, prev: 0.0, above_threshold: false, since_last: f32::INFINITY, clock: 0.0,
+            beat_times: Default::default(), onsets: Default::default(), onset_dt: 0.0, env: 0.0, bpm: 0.0, confidence: 0.0,
+        }
     }
 }
 
@@ -78,46 +107,163 @@ impl BeatTracker {
     /// Feeds one analysis frame (`energy` = bass energy, `dt` seconds since the last call).
     pub fn process(&mut self, energy: f32, dt: f32) -> bool {
         self.since_last += dt;
+        self.clock += dt as f64;
         let rising = energy > self.prev;
+        let onset = (energy.max(0.0).sqrt() - self.prev.max(0.0).sqrt()).max(0.0);
         self.prev = energy;
-        let floor = 1e-4;
-        let beat = rising && energy > floor && energy > self.avg * self.sensitivity && self.since_last > 0.28;
+        if (dt - self.onset_dt).abs() > self.onset_dt * 0.01 {
+            self.onsets.clear();
+            self.onset_dt = dt;
+        }
+        self.onsets.push_back(onset);
+        if self.onsets.len() as f32 * dt > PULSE_SECS {
+            self.onsets.pop_front();
+        }
+        let threshold = (self.avg * self.sensitivity).max(1e-6);
+        let attack = !self.above_threshold && rising && energy > threshold;
+        self.above_threshold = attack || (self.above_threshold && energy > threshold * 0.75);
+        let beat = attack && self.since_last > 0.28;
         // ~1 s running average of the bass level.
         let a = 1.0 - (-dt / 1.0f32).exp();
         self.avg += (energy - self.avg) * a;
         if beat {
-            if (0.25..2.0).contains(&self.since_last) {
-                self.intervals.push_back(self.since_last);
-                if self.intervals.len() > 16 {
-                    self.intervals.pop_front();
-                }
-                self.estimate();
+            if self.since_last >= 2.0 {
+                self.beat_times.clear();
             }
+            self.beat_times.push_back(self.clock);
+            if self.beat_times.len() > 24 {
+                self.beat_times.pop_front();
+            }
+            self.estimate();
             self.since_last = 0.0;
             self.env = 1.0;
         } else {
             self.env *= (-dt / 0.15f32).exp();
+            if self.since_last >= 2.0 {
+                self.beat_times.clear();
+                self.bpm = 0.0;
+                self.confidence = 0.0;
+            }
         }
         beat
     }
 
-    /// The beat period is the typical gap between kicks; a missed kick shows as a double (or triple) gap, so gaps
-    /// are divided by the whole number of typical gaps they span. Confidence = the share of gaps that agree.
+    /// The length of a beat (seconds) in the kick band's rhythm of the last few seconds, or `None` before there
+    /// are a few seconds of it.
+    ///
+    /// The autocorrelation of the onsets peaks at the beat and at every whole multiple and fraction of it that
+    /// lines up with hits. From its highest peak (often a bar or two beats, where the whole pattern repeats), it
+    /// steps down by halves or thirds while there is still a clear peak: the fastest steady pulse. That pulse is the beat unless it
+    /// is fast (over `HALVE_ABOVE_BPM`) and every other hit on it is clearly weaker (kick, bass, kick, bass…): then
+    /// those are notes between beats and a beat is two of its steps. (At pop tempos a weaker hit every other beat
+    /// is the usual kick on 1 and 3 with a softer 2 and 4, and stays a beat.)
+    fn pulse_period(&self) -> Option<f32> {
+        let dt = self.onset_dt;
+        let n = self.onsets.len();
+        if dt <= 0.0 || (n as f32) * dt < 3.0 {
+            return None;
+        }
+        let mean = self.onsets.iter().sum::<f32>() / n as f32;
+        let o: Vec<f32> = self.onsets.iter().map(|v| v - mean).collect();
+        let lo = ((60.0 / MAX_BPM / dt).floor() as usize).max(2);
+        let hi = ((60.0 / MIN_BPM / dt).ceil() as usize).min(n / 2);
+        if hi <= lo + 2 {
+            return None;
+        }
+        let acf: Vec<f32> = (0..=hi + 1).map(|lag| {
+            if lag < lo - 1 {
+                return 0.0;
+            }
+            o[lag..].iter().zip(&o).map(|(a, b)| a * b).sum::<f32>() / (n - lag) as f32
+        }).collect();
+        let peak_near = |at: f32| -> Option<usize> {
+            let (a, b) = (((at - 2.0).floor() as usize).max(lo), ((at + 2.0).ceil() as usize).min(hi));
+            (a <= b).then(|| (a..=b).max_by(|&x, &y| acf[x].total_cmp(&acf[y])))?
+        };
+        let mut lag = (lo..=hi).max_by(|&a, &b| acf[a].total_cmp(&acf[b]))?;
+        if acf[lag] <= 0.0 {
+            return None;
+        }
+        // A half or a third as long is still a clear pulse: that's the beat (the longer one is a bar, half a bar or
+        // three beats).
+        while let Some(part) = [2.0, 3.0].into_iter().find_map(|d| peak_near(lag as f32 / d).filter(|&p| p < lag && acf[p] >= 0.5 * acf[lag])) {
+            lag = part;
+        }
+        // Between two hops: the top of the parabola through the peak and its neighbours.
+        let (y0, y1, y2) = (acf[lag - 1], acf[lag], acf[lag + 1]);
+        let bend = y0 - 2.0 * y1 + y2;
+        let mut period = lag as f32 + if bend < 0.0 { (0.5 * (y0 - y2) / bend).clamp(-0.5, 0.5) } else { 0.0 };
+        while 60.0 / (period * dt) > HALVE_ABOVE_BPM && self.alternates(period) {
+            period *= 2.0;
+        }
+        Some(period * dt)
+    }
+
+    /// True when, stepping `period` hops at a time, every other step is clearly weaker than the one before it.
+    fn alternates(&self, period: f32) -> bool {
+        let bar = 2.0 * period;
+        let bins = (bar.round() as usize).max(4);
+        let mut fold = vec![0.0f32; bins];
+        for (i, v) in self.onsets.iter().enumerate() {
+            let phase = (i as f32 % bar) / bar;
+            fold[((phase * bins as f32) as usize).min(bins - 1)] += v;
+        }
+        // Each phase with its neighbours (a hit can land a hop early or late).
+        let near = |i: usize| (0..5).map(|k| fold[(i + bins + k - 2) % bins]).sum::<f32>();
+        let strong = (0..bins).max_by(|&a, &b| near(a).total_cmp(&near(b))).unwrap_or(0);
+        let other = near((strong + bins / 2) % bins);
+        other < 0.85 * near(strong)
+    }
+
+    /// The tempo from the gaps between detected beats that are a whole number of beats apart (not only neighbours:
+    /// with a bass note between two kicks, the kick before is two detections back). Confidence = the share of
+    /// beats that have such a beat before them.
     fn estimate(&mut self) {
-        if self.intervals.len() < 4 {
+        if self.beat_times.len() < 5 {
             return;
         }
-        let mut sorted: Vec<f32> = self.intervals.iter().copied().collect();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        // The typical gap: the median of the shorter half (long gaps are usually missed kicks).
-        let base = sorted[sorted.len() / 3];
-        let folded: Vec<f32> = sorted.iter().map(|iv| iv / (iv / base).round().max(1.0)).collect();
-        let agreeing: Vec<f32> = folded.iter().copied().filter(|p| ((p - base) / base).abs() < 0.06).collect();
-        self.confidence = agreeing.len() as f32 / folded.len() as f32;
-        // The mean of the agreeing gaps, not the median: beat times are quantised to frames (16.7 ms at 60 fps),
-        // so a median lands on a whole number of frames (128 BPM reads as 128.6); the mean averages that out.
-        let mean = agreeing.iter().sum::<f32>() / agreeing.len().max(1) as f32;
-        self.bpm = dance_range(60.0 / mean.max(0.1));
+        let pulse = self.pulse_period();
+        let base = match pulse {
+            Some(p) => p,
+            None => {
+                // Not enough rhythm heard yet: the typical gap between neighbouring beats.
+                let mut gaps: Vec<f32> = self.beat_times.iter().zip(self.beat_times.iter().skip(1)).map(|(a, b)| (b - a) as f32).collect();
+                gaps.sort_by(|a, b| a.total_cmp(b));
+                gaps[gaps.len() / 2]
+            }
+        };
+        let times: Vec<f64> = self.beat_times.iter().copied().collect();
+        let mut beats = Vec::new();
+        let (mut with_room, mut on_grid) = (0, 0);
+        for (j, &t) in times.iter().enumerate().skip(1) {
+            let mut agreed = false;
+            for &before in times[..j].iter().rev() {
+                let gap = (t - before) as f32;
+                if gap > 2.5 * base {
+                    break;
+                }
+                let k = (gap / base).round();
+                if k >= 1.0 && ((gap / k - base) / base).abs() < 0.06 {
+                    beats.push(gap / k);
+                    agreed = true;
+                }
+            }
+            with_room += 1;
+            on_grid += agreed as usize;
+        }
+        self.confidence = on_grid as f32 / with_room.max(1) as f32;
+        if pulse.is_none() {
+            // A first guess (a bass note between the kicks can read as twice the tempo): shown, but too unsure for
+            // the clock to lock on; once locked it keeps that octave, so it waits for the pulse.
+            self.confidence = self.confidence.min(0.5);
+        }
+        if beats.is_empty() {
+            return;
+        }
+        // The mean, not the median: beat times are quantised to frames (16.7 ms at 60 fps), so a median lands on a
+        // whole number of frames (128 BPM reads as 128.6); the mean averages that out.
+        let mean = beats.iter().sum::<f32>() / beats.len() as f32;
+        self.bpm = 60.0 / mean.max(0.1);
     }
 
     pub fn reset(&mut self) {
@@ -173,14 +319,92 @@ mod native {
 
     use super::{AudioAnalysis, BeatTracker, FFT_SIZE, SPECTRUM_BARS, FFT_BINS, WAVE_SAMPLES};
 
-    /// The newest (left, right) samples; mono sources fill both.
-    type Ring = Arc<Mutex<VecDeque<[f32; 2]>>>;
+    type Ring = Arc<Mutex<InputRing>>;
 
     /// How many samples the ring keeps (made this big up front).
     const RING_LEN: usize = FFT_SIZE * 2;
     /// At most this many play-through samples wait for the next frame (about 1.4 s at 48 kHz): a stalled screen
     /// thread can't make the sound thread's buffer grow.
     const FRESH_MAX: usize = 1 << 16;
+    /// Keep a few seconds of kick energy across a slow render. The full audio used by the meters stays small.
+    const KICK_HOPS_PER_SECOND: u32 = 100;
+    const KICK_BACKLOG: usize = 4 * KICK_HOPS_PER_SECOND as usize;
+
+    struct InputRing {
+        frames: VecDeque<[f32; 2]>,
+        kicks: KickInput,
+    }
+
+    impl Default for InputRing {
+        fn default() -> Self {
+            Self { frames: VecDeque::with_capacity(RING_LEN), kicks: KickInput::new() }
+        }
+    }
+
+    impl InputRing {
+        fn push(&mut self, rate: u32, frames: impl IntoIterator<Item = [f32; 2]>) {
+            if self.kicks.rate != rate {
+                self.kicks.reset(rate);
+                self.frames.clear();
+            }
+            let kicks = &mut self.kicks;
+            push_newest(&mut self.frames, frames.into_iter().inspect(|&[left, right]| kicks.push((left + right) * 0.5)));
+        }
+    }
+
+    /// A lightweight kick-band filter at the input sample rate. Each hop is measured in audio samples,
+    /// independently of when the interface can draw its next frame.
+    struct KickInput {
+        rate: u32,
+        hop: u32,
+        low_alpha: f32,
+        high_alpha: f32,
+        below_kick: f32,
+        low: f32,
+        bass: f32,
+        power: f32,
+        count: u32,
+        levels: VecDeque<f32>,
+        discontinuity: bool,
+    }
+
+    impl KickInput {
+        fn new() -> Self {
+            let mut input = Self {
+                rate: 0, hop: 1, low_alpha: 0.0, high_alpha: 0.0, below_kick: 0.0, low: 0.0, bass: 0.0,
+                power: 0.0, count: 0, levels: VecDeque::with_capacity(KICK_BACKLOG), discontinuity: true,
+            };
+            input.reset(48_000);
+            input
+        }
+
+        fn reset(&mut self, rate: u32) {
+            self.rate = rate.max(1);
+            self.hop = (self.rate / KICK_HOPS_PER_SECOND).max(1);
+            let alpha = |hz: f32| 1.0 - (-TAU * hz / self.rate as f32).exp();
+            self.low_alpha = alpha(130.0);
+            self.high_alpha = alpha(40.0);
+            (self.below_kick, self.low, self.bass, self.power, self.count) = (0.0, 0.0, 0.0, 0.0, 0);
+            self.levels.clear();
+            self.discontinuity = true;
+        }
+
+        fn push(&mut self, sample: f32) {
+            self.below_kick += self.high_alpha * (sample - self.below_kick);
+            self.low += self.low_alpha * (sample - self.below_kick - self.low);
+            self.bass += self.low_alpha * (self.low - self.bass);
+            self.power += self.bass * self.bass;
+            self.count += 1;
+            if self.count == self.hop {
+                if self.levels.len() == KICK_BACKLOG {
+                    self.levels.pop_front();
+                    self.discontinuity = true;
+                }
+                self.levels.push_back(self.power / self.hop as f32);
+                (self.power, self.count) = (0.0, 0);
+            }
+        }
+    }
 
     /// Adds samples to the ring, dropping the oldest first so it never grows past `RING_LEN` (no allocation on the
     /// sound thread: the ring was made that big).
@@ -248,6 +472,8 @@ mod native {
         /// Fine spectrum for shaders (ISF `audioFFT`): log-spaced bins 30 Hz–16 kHz, 0..1.
         bins: Vec<f32>,
         last_update: Option<web_time::Instant>,
+        /// Reused every update to process the kick hops without holding the audio input lock.
+        kick_levels: VecDeque<f32>,
         /// Analyze samples pushed from the network session instead of a device.
         network: bool,
         /// Analyzing the sound Phosphor plays (movie clips) instead of an input device.
@@ -287,7 +513,7 @@ mod native {
             let window = (0..FFT_SIZE).map(|i| 0.5 - 0.5 * (TAU * i as f32 / FFT_SIZE as f32).cos()).collect();
             let mut input = Self {
                 stream: None,
-                ring: Arc::new(Mutex::new(VecDeque::with_capacity(RING_LEN))),
+                ring: Arc::new(Mutex::new(InputRing::default())),
                 sample_rate: 48_000,
                 devices: Vec::new(),
                 current: None,
@@ -302,6 +528,7 @@ mod native {
                 spectrum: vec![0.0; SPECTRUM_BARS],
                 bins: vec![0.0; FFT_BINS],
                 last_update: None,
+                kick_levels: VecDeque::with_capacity(KICK_BACKLOG),
                 network: false,
                 clips: false,
                 #[cfg(target_os = "macos")]
@@ -360,7 +587,7 @@ mod native {
 
         /// One line for the bench: where samples come from and how many are queued.
         pub fn debug_line(&self) -> String {
-            let n = self.ring.lock().map(|q| q.len()).unwrap_or(0);
+            let n = self.ring.lock().map(|q| q.frames.len()).unwrap_or(0);
             format!("source={} ring={n} rate={} level={:.3}", self.current.as_deref().unwrap_or("default input"), self.sample_rate, self.analysis.level)
         }
 
@@ -389,9 +616,8 @@ mod native {
             }
             if rate > 0 && rate != self.sample_rate {
                 self.sample_rate = rate;
-                self.beats = BeatTracker::default();
             }
-            push_newest(&mut lock(&self.ring), samples.chunks_exact(2).map(|lr| [lr[0], lr[1]]));
+            lock(&self.ring).push(self.sample_rate, samples.chunks_exact(2).map(|lr| [lr[0], lr[1]]));
         }
 
         /// Feeds viewer audio (mono, 48 kHz) into the analyzer.
@@ -399,7 +625,7 @@ mod native {
             if !self.network {
                 return;
             }
-            push_newest(&mut lock(&self.ring), samples.iter().map(|v| [*v; 2]));
+            lock(&self.ring).push(48_000, samples.iter().map(|v| [*v; 2]));
         }
 
         pub fn spectrum(&self) -> &[f32] {
@@ -450,20 +676,18 @@ mod native {
                 let at = rate.clone();
                 let sound = crate::ndi::NdiSound::connect(source, move |frames, r| {
                     at.store(r, std::sync::atomic::Ordering::Relaxed);
-                    feed(frames);
+                    feed(frames, r);
                 })?;
                 self.ndi = Some((sound, rate));
                 self.sample_rate = 48_000;
-                self.beats = BeatTracker::default();
                 self.current = name.map(str::to_string);
                 return Ok(());
             }
             #[cfg(target_os = "macos")]
             if name == Some(super::SYSTEM_SOUND) {
                 let feed = self.feeder();
-                self.system = Some(crate::screen_capture::SystemSound::start(move |frames| feed(frames)));
+                self.system = Some(crate::screen_capture::SystemSound::start(move |frames| feed(frames, crate::screen_capture::SYSTEM_SOUND_RATE)));
                 self.sample_rate = crate::screen_capture::SYSTEM_SOUND_RATE;
-                self.beats = BeatTracker::default();
                 self.current = name.map(str::to_string);
                 return Ok(());
             }
@@ -483,6 +707,7 @@ mod native {
             let supported = if loopback { device.default_output_config() } else { device.default_input_config() }.map_err(|e| e.to_string())?;
             let channels = supported.channels().max(1) as usize;
             self.sample_rate = supported.sample_rate();
+            let sample_rate = self.sample_rate;
             let config: cpal::StreamConfig = supported.config();
             let ring = self.ring.clone();
             let (fresh, through_on) = (self.fresh.clone(), self.through_on.clone());
@@ -507,7 +732,7 @@ mod native {
                     let room = FRESH_MAX.saturating_sub(f.len());
                     f.extend(frames.clone().take(room));
                 }
-                push_newest(&mut lock(&ring), frames);
+                lock(&ring).push(sample_rate, frames);
             };
             // Every sample format cpal has for an interface (24- and 32-bit ones are common on pro interfaces): as
             // floats, the way the analysis takes them.
@@ -592,24 +817,28 @@ mod native {
             }
             self.network = false;
             self.clips = false;
-            self.ring.lock().unwrap().clear();
+            let mut ring = lock(&self.ring);
+            ring.frames.clear();
+            ring.kicks.reset(48_000);
             self.analysis = AudioAnalysis::default();
             self.spectrum.iter_mut().for_each(|v| *v = 0.0);
             self.beats.reset();
+            self.last_update = None;
+            self.sample_rate = 48_000;
         }
 
         /// Where a sound source's frames go (on its own thread): the analyzer's ring, and play-through while it's on.
-        fn feeder(&self) -> impl Fn(&[[f32; 2]]) + Send + Sync + 'static {
+        fn feeder(&self) -> impl Fn(&[[f32; 2]], u32) + Send + Sync + 'static {
             let ring = self.ring.clone();
             let (fresh, through_on) = (self.fresh.clone(), self.through_on.clone());
-            move |frames| {
+            move |frames, rate| {
                 if through_on.load(std::sync::atomic::Ordering::Relaxed)
                     && let Ok(mut f) = fresh.lock()
                 {
                     let room = FRESH_MAX.saturating_sub(f.len());
                     f.extend_from_slice(&frames[..room.min(frames.len())]);
                 }
-                push_newest(&mut lock(&ring), frames.iter().copied());
+                lock(&ring).push(rate, frames.iter().copied());
             }
         }
 
@@ -628,23 +857,27 @@ mod native {
             #[cfg(any(target_os = "macos", windows))]
             if let Some(rate) = self.ndi.as_ref().map(|(_, r)| r.load(std::sync::atomic::Ordering::Relaxed)).filter(|r| *r > 0 && *r != self.sample_rate) {
                 self.sample_rate = rate;
-                self.beats = BeatTracker::default();
             }
             let now = web_time::Instant::now();
             let dt = self.last_update.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32()).clamp(0.001, 0.1);
             self.last_update = Some(now);
-            {
-                let q = self.ring.lock().unwrap();
-                if q.len() < FFT_SIZE {
+            let (kick_dt, kick_tail, discontinuity) = {
+                let mut input = lock(&self.ring);
+                if input.frames.len() < FFT_SIZE {
+                    self.analysis.beat = false;
                     return self.analysis;
                 }
+                let q = &input.frames;
                 let start = q.len() - FFT_SIZE;
                 for i in 0..FFT_SIZE {
                     let s = q[start + i];
                     self.stereo[i] = s;
                     self.raw[i] = (s[0] + s[1]) * 0.5;
                 }
-            }
+                let kicks = &mut input.kicks;
+                std::mem::swap(&mut self.kick_levels, &mut kicks.levels);
+                (kicks.hop as f32 / kicks.rate as f32, kicks.count as f32 / kicks.rate as f32, std::mem::take(&mut kicks.discontinuity))
+            };
             let rms = (self.raw.iter().map(|v| v * v).sum::<f32>() / FFT_SIZE as f32).sqrt();
             for (i, c) in self.scratch.iter_mut().enumerate() {
                 *c = Complex::new(self.raw[i] * self.window[i], 0.0);
@@ -682,9 +915,18 @@ mod native {
             for (s, v) in self.spectrum.iter_mut().zip(bars) {
                 follow(s, v);
             }
-            // Kick detection works on the raw bass energy (independent of Gain).
-            let kick = band(40.0, 130.0);
-            let hit = self.beats.process(kick * kick, dt);
+            if discontinuity {
+                self.beats.reset();
+            }
+            let hops = self.kick_levels.len();
+            let mut hit = false;
+            for (i, power) in self.kick_levels.drain(..).enumerate() {
+                if self.beats.process(power, kick_dt) {
+                    hit = true;
+                    self.analysis.beat_age = (hops - 1 - i) as f32 * kick_dt + kick_tail;
+                    self.analysis.beat_strength = power.sqrt();
+                }
+            }
             self.beats.fill(&mut self.analysis, hit);
             self.analysis
         }
@@ -693,6 +935,113 @@ mod native {
     #[cfg(test)]
     mod ring_tests {
         use super::*;
+
+        fn measure_kicks(rate: u32, bpm: u32, buffers_ms: &[usize], pickups: bool) -> AudioAnalysis {
+            let mut input = AudioInput::new();
+            input.use_clips();
+            let period = rate as usize * 60 / bpm as usize;
+            let end = 16 * rate as usize;
+            let mut head = 0;
+            let mut analysis = AudioAnalysis::default();
+            for gap_ms in buffers_ms.iter().cycle() {
+                let tail = (head + gap_ms * rate as usize / 1000).min(end);
+                let samples: Vec<_> = (head..tail).flat_map(|i| {
+                    let phase = i % period;
+                    let pickup = pickups && (i / period).is_multiple_of(4) && phase >= period / 2;
+                    let age = (phase - if pickup { period / 2 } else { 0 }) as f32 / rate as f32;
+                    let kick = if age < 0.075 {
+                        (-40.0 * age).exp() * if pickup { 0.65 } else { 1.0 }
+                    } else {
+                        0.0
+                    };
+                    let time = i as f32 / rate as f32;
+                    let sample = 0.3 * kick * (TAU * 58.0 * time).sin() + 0.02 * (TAU * 1000.0 * time).sin();
+                    [sample, sample]
+                }).collect();
+                input.push_clips(&samples, rate);
+                analysis = input.update();
+                head = tail;
+                if head == end {
+                    break;
+                }
+            }
+            analysis
+        }
+
+        #[test]
+        fn tempo_uses_samples_even_when_the_interface_stalls() {
+            for (rate, expected) in [(48_000, 120), (44_100, 180)] {
+                let smooth = measure_kicks(rate, expected, &[16, 17], false);
+                let stalled = measure_kicks(rate, expected, &[430, 16, 510, 93], false);
+                assert!((stalled.bpm - expected as f32).abs() < 2.0, "{stalled:?}");
+                assert!((smooth.bpm - stalled.bpm).abs() < 0.5, "{smooth:?} vs {stalled:?}");
+                assert!(stalled.confidence > 0.8, "{stalled:?}");
+            }
+        }
+
+        /// A bar of music in the kick band: `(beat position, level)` hits repeated every 4 beats at `bpm`, fed in
+        /// 17 ms buffers for `secs` seconds.
+        fn measure_pattern(bpm: f32, hits: &[(f32, f32)], secs: usize) -> AudioAnalysis {
+            let rate = 48_000usize;
+            let mut input = AudioInput::new();
+            input.use_clips();
+            let beat = 60.0 / bpm;
+            let end = secs * rate;
+            let mut analysis = AudioAnalysis::default();
+            let mut head = 0;
+            while head < end {
+                let tail = (head + rate * 17 / 1000).min(end);
+                let samples: Vec<_> = (head..tail).flat_map(|i| {
+                    let time = i as f32 / rate as f32;
+                    let in_bar = time % (4.0 * beat);
+                    let mut sample = 0.01 * (TAU * 3000.0 * time).sin();
+                    for &(at, level) in hits {
+                        let age = in_bar - at * beat;
+                        if (0.0..0.12).contains(&age) {
+                            sample += 0.3 * level * (-30.0 * age).exp() * (TAU * 55.0 * time).sin();
+                        }
+                    }
+                    [sample, sample]
+                }).collect();
+                input.push_clips(&samples, rate as u32);
+                analysis = input.update();
+                head = tail;
+            }
+            analysis
+        }
+
+        /// Bass notes between the kicks are not beats: slower music with an off-beat bass line used to read
+        /// nearly twice its tempo.
+        #[test]
+        fn a_bass_line_between_kicks_does_not_double_the_tempo() {
+            let four = |bass: &[(f32, f32)]| -> Vec<(f32, f32)> { (0..4).map(|b| (b as f32, 1.0)).chain(bass.iter().copied()).collect() };
+            let offbeats = four(&[(0.5, 0.8), (1.5, 0.8), (2.5, 0.8), (3.5, 0.8)]);
+            let syncopated = four(&[(0.75, 0.7), (1.5, 0.6), (2.75, 0.7), (3.5, 0.6)]);
+            let hiphop = vec![(0.0, 1.0), (1.5, 0.8), (2.0, 1.0), (2.75, 0.7), (1.0, 0.5), (3.0, 0.5)];
+            let rock = vec![(0.0, 1.0), (1.0, 0.5), (2.0, 1.0), (3.0, 0.5)];
+            for (name, bpm, pattern) in [
+                ("off-beat bass", 96.0, &offbeats),
+                ("off-beat bass", 105.0, &offbeats),
+                ("syncopated bass", 124.0, &syncopated),
+                ("syncopated bass", 100.0, &syncopated),
+                ("hip-hop", 90.0, &hiphop),
+                ("kick on 1 and 3, softer 2 and 4", 120.0, &rock),
+                ("kick on 1 and 3, softer 2 and 4", 140.0, &rock),
+                ("four on the floor", 128.0, &four(&[])),
+                ("four on the floor", 172.0, &four(&[])),
+                ("four on the floor", 75.0, &four(&[])),
+            ] {
+                let analysis = measure_pattern(bpm, pattern, 16);
+                assert!((analysis.bpm - bpm).abs() < 1.0 && analysis.confidence > 0.5, "{name} at {bpm}: read {:.1} ({analysis:?})", analysis.bpm);
+            }
+        }
+
+        #[test]
+        fn occasional_bass_pickups_do_not_double_the_tempo() {
+            let analysis = measure_kicks(48_000, 100, &[480, 17, 26], true);
+            assert!((analysis.bpm - 100.0).abs() < 2.0, "{analysis:?}");
+            assert!(analysis.confidence >= 0.6, "{analysis:?}");
+        }
 
         /// The ring keeps only the newest `RING_LEN` samples and never grows past the size it was made with (the
         /// sound thread pushes into it: growing would allocate there), even for a block bigger than the ring.
@@ -720,7 +1069,7 @@ mod native {
             let feed = input.feeder();
             let block = vec![[0.25f32; 2]; 4096];
             for _ in 0..(FRESH_MAX / 4096 + 5) {
-                feed(&block);
+                feed(&block, 48_000);
             }
             assert_eq!(lock(&input.fresh).len(), FRESH_MAX, "a stalled frame can't grow it");
             std::mem::swap(&mut *lock(&input.fresh), &mut input.heard);
